@@ -783,7 +783,7 @@ function normalizeUrl(input) {
   if (/^[a-z]+:\/\//i.test(raw) || raw.startsWith('about:')) return raw;
   // Looks like a domain? go straight there; otherwise search.
   if (/^[^\s]+\.[^\s]{2,}(\/.*)?$/.test(raw)) return `https://${raw}`;
-  return `https://duckduckgo.com/?q=${encodeURIComponent(raw)}`;
+  return `https://www.google.com/search?q=${encodeURIComponent(raw)}`;
 }
 
 function fetchJsonViaSession(url, ses) {
