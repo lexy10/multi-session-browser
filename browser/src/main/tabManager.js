@@ -31,21 +31,24 @@ function setDataSaverLevel(level) {
 }
 function getDataSaverLevel() { return dataSaver; }
 
-// Pure marketing analytics / ads — safe to drop for bandwidth.
-const TRACKER_BLOCKLIST = [
-  'analytics.tiktok.com', 'connect.facebook.net', 'facebook.net',
-  'googletagmanager.com', 'google-analytics.com', 'analytics.google.com',
-  'doubleclick.net', 'googlesyndication.com', 'googleadservices.com',
-  'crcldu.com', 'hotjar.com', 'mixpanel.com', 'amplitude.com', 'fullstory.com'
-];
+// Tracker blocking disabled — many hardened sites detect a missing ad/analytics
+// script as ad-blocker presence and refuse access or hard-challenge the session.
+// Data Saver still drops heavy media below; only marketing-tracker blocking is off.
+const TRACKER_BLOCKLIST = [];
 
-// NEVER block these — anti-bot / CAPTCHA / security / geo-compliance vendors.
+// NEVER block these — anti-bot / CAPTCHA / security / CDN / font vendors.
 // Blocking their scripts makes sites treat you as a bot and hard-challenge you.
 const NEVER_BLOCK = [
   'recaptcha', 'hcaptcha', 'captcha', 'turnstile',
-  'perimeterx', 'px-cloud', 'px-cdn', 'datadome', 'kasada',
+  'perimeterx', 'px-cloud', 'px-cdn', 'px-client', 'pxchk',
+  'human.com', 'humansecurity',
+  'datadome', 'kasada',
   'arkoselabs', 'arkose', 'funcaptcha', 'castle.io', 'fingerprint',
-  'cloudflare', 'akamai', 'akamaihd', 'geocomply', 'geo.captcha'
+  'cloudflare', 'challenges.cloudflare', 'akamai', 'akamaihd',
+  'geocomply', 'geo.captcha',
+  'sentry.io', 'newrelic', 'nr-data.net',
+  'fonts.googleapis.com', 'fonts.gstatic.com',
+  'cdn.jsdelivr.net', 'cdnjs.cloudflare.com', 'unpkg.com'
 ];
 
 // Streaming / heavy video, often fetched as xhr so type alone won't catch it.
@@ -98,6 +101,64 @@ class TabManager {
       callback(ALLOWED_PERMISSIONS.includes(permission));
     });
     ses.setPermissionCheckHandler((_wc, permission) => ALLOWED_PERMISSIONS.includes(permission));
+
+    // Fix outgoing headers: Electron's sec-ch-ua is missing "Google Chrome",
+    // which anti-bot services (Cloudflare, DataDome, PerimeterX) read as
+    // non-Chrome automation. Patch the HTTP-level client hints so they match the
+    // JS-level navigator.userAgentData the fingerprint script injects.
+    const chromeVer = process.versions.chrome || '124.0.0.0';
+    const chromeMajor = chromeVer.split('.')[0];
+    const chPlatform = process.platform === 'darwin' ? '"macOS"' : '"Windows"';
+    const _gChars = [' ', '(', ':', '-', '.', '/', ')', ';', '=', '?', '_'];
+    const _gM = parseInt(chromeMajor, 10) || 130;
+    const _greaseBrand = 'Not' + _gChars[_gM % _gChars.length] + 'A' + _gChars[(_gM + 1) % _gChars.length] + 'Brand';
+    const _greaseVer = ['8', '99', '24'][Math.floor(_gM / 4) % 3];
+    ses.webRequest.onBeforeSendHeaders((details, cb) => {
+      const h = details.requestHeaders;
+      h['sec-ch-ua'] = `"Chromium";v="${chromeMajor}", "Google Chrome";v="${chromeMajor}", "${_greaseBrand}";v="${_greaseVer}"`;
+      h['sec-ch-ua-mobile'] = '?0';
+      h['sec-ch-ua-platform'] = chPlatform;
+      if (h['sec-ch-ua-full-version-list'] !== undefined) {
+        h['sec-ch-ua-full-version-list'] = `"Chromium";v="${chromeVer}", "Google Chrome";v="${chromeVer}", "${_greaseBrand}";v="${_greaseVer}.0.0.0"`;
+      }
+      if (h['sec-ch-ua-platform-version'] !== undefined) {
+        h['sec-ch-ua-platform-version'] = process.platform === 'darwin' ? '"14.5.0"' : '"15.0.0"';
+      }
+      if (h['sec-ch-ua-arch'] !== undefined) {
+        h['sec-ch-ua-arch'] = process.platform === 'darwin' ? '"arm"' : '"x86"';
+      }
+      if (h['sec-ch-ua-bitness'] !== undefined) {
+        h['sec-ch-ua-bitness'] = '"64"';
+      }
+      if (h['sec-ch-ua-model'] !== undefined) {
+        h['sec-ch-ua-model'] = '""';
+      }
+      if (h['sec-ch-ua-wow64'] !== undefined) {
+        h['sec-ch-ua-wow64'] = '?0';
+      }
+      if (h['User-Agent'] && h['User-Agent'].includes('Electron')) {
+        h['User-Agent'] = CHROME_UA;
+      }
+      cb({ requestHeaders: h });
+    });
+
+    // Strip response headers that interfere with anti-bot / embedded content:
+    //  - Permissions-Policy / Feature-Policy: blocks geolocation in cross-origin iframes
+    //  - Content-Security-Policy: blocks legitimate third-party anti-bot collectors
+    ses.webRequest.onHeadersReceived((details, cb) => {
+      const h = details.responseHeaders;
+      if (h) {
+        for (const key of Object.keys(h)) {
+          const lk = key.toLowerCase();
+          if (lk === 'permissions-policy' || lk === 'feature-policy' ||
+              lk === 'content-security-policy' || lk === 'content-security-policy-report-only') {
+            delete h[key];
+          }
+        }
+      }
+      cb({ responseHeaders: h });
+    });
+
     // Data Saver: drop heavy/non-essential requests to conserve proxy bandwidth.
     ses.webRequest.onBeforeRequest((details, cb) => {
       cb(shouldBlock(details.url, details.resourceType) ? { cancel: true } : {});
