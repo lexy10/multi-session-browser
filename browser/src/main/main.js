@@ -172,6 +172,7 @@ ipcMain.handle('clicker:getSettings', () => tabManager.getClickerSettings());
 ipcMain.handle('clicker:saveSettings', (_e, patch) => tabManager.saveClickerSettings(patch || {}));
 ipcMain.handle('clicker:pick', (_e, { id }) => tabManager.startClickPick(id));
 ipcMain.handle('clicker:start', (_e, { id }) => tabManager.startClicker(id));
+ipcMain.handle('clicker:resume', (_e, { id }) => tabManager.resumeClicker(id));
 ipcMain.handle('clicker:stop', (_e, { id }) => tabManager.stopClicker(id));
 ipcMain.handle('clicker:clearTarget', (_e, { id }) => tabManager.clearClickTarget(id));
 ipcMain.on('tabs:setContentBounds', (_e, rect) => tabManager.setContentBounds(rect));

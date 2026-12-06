@@ -544,28 +544,15 @@ function clickerOf(t) {
 function refreshClickerUI(t) {
   if (!t) t = activeTab();
   const c = clickerOf(t);
-  $('#clicker-target').textContent = c.hasTarget ? `(${c.target.x}, ${c.target.y})` : 'Not set';
+  $('#clicker-target').textContent = c.hasTarget
+    ? `Area ${c.target.width}×${c.target.height} selected`
+    : 'No area selected';
   $('#clicker-clear').disabled = !c.hasTarget;
   const toggle = $('#clicker-toggle');
-  toggle.textContent = c.running ? 'Stop' : 'Start';
   toggle.classList.toggle('danger', c.running);
-  toggle.disabled = !c.hasTarget && !c.running;
-  setClickerStatus(c);
-}
-
-function setClickerStatus(c) {
-  const box = $('#clicker-status');
-  if (!box) return;
-  if (c.running) {
-    box.textContent = c.max > 0 ? `Clicking… ${c.done} / ${c.max}` : `Clicking… ${c.done}`;
-    box.className = 'clicker-status running';
-  } else if (c.done > 0) {
-    box.textContent = `Stopped after ${c.done} click${c.done === 1 ? '' : 's'}`;
-    box.className = 'clicker-status';
-  } else {
-    box.textContent = c.hasTarget ? 'Ready' : 'Pick a button to begin';
-    box.className = 'clicker-status';
-  }
+  if (c.running) { toggle.textContent = 'Stop'; toggle.disabled = false; }
+  else if (c.paused) { toggle.textContent = 'Resume'; toggle.disabled = false; }
+  else { toggle.textContent = 'Start clicking'; toggle.disabled = !c.hasTarget; }
 }
 
 async function saveClickerFromInputs() {
@@ -604,11 +591,15 @@ async function toggleClicker() {
   $('#clicker-error').textContent = '';
   const c = clickerOf(t);
   if (c.running) {
-    await window.api.clicker.stop(t.id);
+    await window.api.clicker.stop(t.id);        // stop; modal stays open
+  } else if (c.paused) {
+    await window.api.clicker.resume(t.id);
+    closeClicker();                             // HUD takes over
   } else {
-    if (!c.hasTarget) { $('#clicker-error').textContent = 'Pick a button first.'; return; }
+    if (!c.hasTarget) { $('#clicker-error').textContent = 'Select an area first.'; return; }
     await saveClickerFromInputs();
     await window.api.clicker.start(t.id);
+    closeClicker();                             // modal goes away; HUD shows progress
   }
 }
 
@@ -618,10 +609,13 @@ function renderClickerButton() {
   if (!btn) return;
   const c = clickerOf(activeTab());
   btn.classList.toggle('clicking', c.running);
+  btn.classList.toggle('paused', c.paused);
   if (label) {
-    label.textContent = c.running
-      ? (c.max > 0 ? `Clicking ${c.done}/${c.max}` : `Clicking ${c.done}`)
-      : 'Auto-click';
+    label.textContent = c.paused
+      ? 'Paused'
+      : (c.running
+          ? (c.max > 0 ? `Clicking ${c.done}/${c.max}` : `Clicking ${c.done}`)
+          : 'Auto-click');
   }
 }
 
@@ -741,14 +735,11 @@ function wire() {
     await refreshAuth();
     applyRole();
   });
-  window.api.on('clicker:tick', ({ id, done, max, running }) => {
+  window.api.on('clicker:tick', ({ id, done, max, running, paused }) => {
     const t = findTab(id);
-    if (t) { t.clicker = Object.assign(clickerOf(t), { done, max, running }); }
+    if (t) { t.clicker = Object.assign(clickerOf(t), { done, max, running, paused }); }
     if (id === state.activeId) {
-      if (!$('#clicker-modal').classList.contains('hidden')) {
-        setClickerStatus(clickerOf(t));
-        refreshClickerUI(t);
-      }
+      if (!$('#clicker-modal').classList.contains('hidden')) refreshClickerUI(t);
       renderClickerButton();
     }
   });

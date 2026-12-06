@@ -54,6 +54,7 @@ contextBridge.exposeInMainWorld('api', {
     saveSettings: (patch) => ipcRenderer.invoke('clicker:saveSettings', patch),
     pick: (id) => ipcRenderer.invoke('clicker:pick', { id }),
     start: (id) => ipcRenderer.invoke('clicker:start', { id }),
+    resume: (id) => ipcRenderer.invoke('clicker:resume', { id }),
     stop: (id) => ipcRenderer.invoke('clicker:stop', { id }),
     clearTarget: (id) => ipcRenderer.invoke('clicker:clearTarget', { id })
   },

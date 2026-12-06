@@ -28,14 +28,57 @@ const IP_CHECK_URL = 'https://ipinfo.io/json';
 const CLICKER_OVERLAY_PRELOAD = path.join(__dirname, 'clickerOverlayPreload.js');
 const CLICKER_OVERLAY_HTML = `<!doctype html><html><head><meta charset="utf-8"><style>
   html,body{margin:0;height:100%;width:100%;overflow:hidden;cursor:crosshair;
-    background:rgba(10,12,20,0.10);}
+    background:rgba(10,12,20,0.12);user-select:none;}
   #banner{position:fixed;top:14px;left:50%;transform:translateX(-50%);
     font:600 13px/1.4 -apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;color:#fff;
     background:rgba(18,20,30,0.94);padding:9px 15px;border-radius:9px;
-    box-shadow:0 6px 20px rgba(0,0,0,.35);pointer-events:none;white-space:nowrap;}
+    box-shadow:0 6px 20px rgba(0,0,0,.35);pointer-events:none;white-space:nowrap;z-index:2;}
   #banner b{color:#7dd3fc;}
+  #sel{position:fixed;display:none;border:2px solid #38bdf8;background:rgba(56,189,248,0.18);
+    box-shadow:0 0 0 9999px rgba(10,12,20,0.04);pointer-events:none;z-index:1;border-radius:3px;}
 </style></head><body>
-  <div id="banner">&#127919; Click the button to auto-click &nbsp;&middot;&nbsp; <b>Esc</b> to cancel</div>
+  <div id="banner">&#127919; Drag to select the area to auto-click &nbsp;&middot;&nbsp; <b>Esc</b> to cancel</div>
+  <div id="sel"></div>
+</body></html>`;
+
+// Pause the clicker when the brightness AT THE CLICK TARGET drops below this
+// fraction of the baseline. Modals dim the game behind them with a dark backdrop;
+// sampling the target (not the whole frame) avoids a bright centred modal card
+// cancelling out the dimming in a whole-frame average.
+const POPUP_DIM_RATIO = 0.8;
+
+// Minimum gap between popup-detection screen captures. capturePage is the
+// clicker's only heavy call, so we throttle it well below a fast click interval.
+const DETECT_MIN_MS = 2000;
+
+// Floating status HUD shown over the active tab while it is clicking.
+const CLICKER_HUD_PRELOAD = path.join(__dirname, 'clickerHudPreload.js');
+const CLICKER_HUD_HTML = `<!doctype html><html><head><meta charset="utf-8"><style>
+  html,body{margin:0;height:100%;width:100%;overflow:hidden;background:transparent;
+    font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;user-select:none;}
+  #card{position:absolute;inset:0;border-radius:12px;padding:9px 11px;box-sizing:border-box;
+    background:rgba(17,20,28,0.95);color:#f1f5f9;box-shadow:0 8px 26px rgba(0,0,0,.4);
+    border:1px solid rgba(255,255,255,0.10);display:flex;flex-direction:column;gap:6px;}
+  #card.paused{border-color:#f87171;background:rgba(40,16,16,0.96);}
+  #top{display:flex;align-items:center;gap:7px;font-size:11px;font-weight:600;letter-spacing:.02em;}
+  #dot{width:8px;height:8px;border-radius:50%;background:#34d399;box-shadow:0 0 0 0 rgba(52,211,153,.6);animation:pulse 1.4s infinite;}
+  #card.paused #dot{background:#f87171;animation:none;}
+  @keyframes pulse{0%{box-shadow:0 0 0 0 rgba(52,211,153,.5);}70%{box-shadow:0 0 0 7px rgba(52,211,153,0);}100%{box-shadow:0 0 0 0 rgba(52,211,153,0);}}
+  #count{font-size:17px;font-weight:700;font-variant-numeric:tabular-nums;line-height:1;}
+  #sub{font-size:10.5px;color:#94a3b8;margin-top:-2px;}
+  #card.paused #sub{color:#fca5a5;}
+  #btns{display:flex;gap:6px;margin-top:1px;}
+  button{flex:1;border:0;border-radius:7px;padding:5px 0;font-size:11.5px;font-weight:600;cursor:pointer;}
+  #stop{background:#ef4444;color:#fff;}
+  #resume{background:#38bdf8;color:#06283d;display:none;}
+  #card.paused #resume{display:block;}
+</style></head><body>
+  <div id="card">
+    <div id="top"><span id="dot"></span><span id="title">Auto-clicking</span></div>
+    <div id="count">0</div>
+    <div id="sub">on this tab</div>
+    <div id="btns"><button id="resume">Resume</button><button id="stop">Stop</button></div>
+  </div>
 </body></html>`;
 
 const ALLOWED_PERMISSIONS = ['geolocation', 'fullscreen', 'clipboard-sanitized-write', 'clipboard-read'];
@@ -114,6 +157,10 @@ class TabManager {
       this._teardownPick();
       if (id != null) this.send('clicker:pickend', { id, picked: false });
     });
+
+    // Floating HUD buttons (Stop / Resume) act on the tab the HUD represents.
+    ipcMain.on('clicker:hudstop', () => this.hudStop());
+    ipcMain.on('clicker:hudresume', () => this.hudResume());
   }
 
   setDataSaver(level) {
@@ -355,7 +402,7 @@ class TabManager {
       url,
       loading: false,
       exitIp: null,
-      clicker: { target: null, running: false, timer: null, done: 0, max: 0 }
+      clicker: { target: null, running: false, paused: false, timer: null, done: 0, max: 0, baseLuma: null, lastSample: 0 }
     };
     this.tabs.set(id, tab);
     this.order.push(id);
@@ -459,6 +506,7 @@ class TabManager {
     tab.view.setVisible(true);
     this._applyBounds(tab);
     this.send('tab:activated', { id });
+    this._refreshHud(); // HUD follows the active tab
     this._persist();
   }
 
@@ -486,6 +534,7 @@ class TabManager {
       const next = this.order[this.order.length - 1];
       if (next) this.activateTab(next);
     }
+    this._refreshHud();
     this._persist();
   }
 
@@ -573,6 +622,7 @@ class TabManager {
     };
     const active = this.tabs.get(this.activeId);
     if (active) this._applyBounds(active);
+    this._refreshHud(); // keep the floating HUD pinned top-right on resize
   }
 
   _applyBounds(tab) {
@@ -601,17 +651,18 @@ class TabManager {
     const c = tab && tab.clicker;
     return {
       hasTarget: Boolean(c && c.target),
-      target: c && c.target ? { x: c.target.x, y: c.target.y } : null,
+      target: c && c.target ? { ...c.target } : null,
       running: Boolean(c && c.running),
+      paused: Boolean(c && c.paused),
       done: c ? c.done : 0,
       max: c ? c.max : 0
     };
   }
 
   /**
-   * Show a transparent overlay over the tab so the user can click the button
-   * they want auto-clicked. The overlay fills the content view's exact bounds,
-   * so the captured clientX/clientY is the coordinate we later replay with
+   * Show a transparent overlay over the tab so the user can DRAG-select the
+   * area to auto-click. The overlay fills the content view's exact bounds, so
+   * the captured rect maps straight to coordinates we replay with
    * sendInputEvent — which works for canvas/video games and real DOM alike.
    */
   async startClickPick(id) {
@@ -619,6 +670,7 @@ class TabManager {
     if (!tab) return { ok: false, error: 'no such tab' };
     if (this.activeId !== id) this.activateTab(id);
     this._teardownPick();
+    this._hideHud(); // don't let the HUD sit over the pick overlay
 
     const overlay = new WebContentsView({
       webPreferences: {
@@ -651,16 +703,28 @@ class TabManager {
     try { overlay.webContents.destroy(); } catch (_e) {}
     const active = this.tabs.get(this.activeId);
     if (active) { active.view.setVisible(true); this._applyBounds(active); }
+    this._refreshHud();
   }
 
-  setClickTarget(id, pt) {
+  /** Store the drag-selected area (clamped to the view, with a small floor). */
+  setClickTarget(id, rect) {
     const tab = this.tabs.get(id);
     if (!tab) return null;
     const b = this.bounds;
-    tab.clicker.target = {
-      x: Math.min(Math.max(0, Math.round(pt.x)), Math.max(0, b.width - 1)),
-      y: Math.min(Math.max(0, Math.round(pt.y)), Math.max(0, b.height - 1))
-    };
+    let x = Math.round(rect.x);
+    let y = Math.round(rect.y);
+    let w = Math.round(rect.width || 0);
+    let h = Math.round(rect.height || 0);
+    // A plain click (no real drag) becomes a small area so clicks still vary.
+    const MIN = 12;
+    if (w < MIN) { x -= Math.floor((MIN - w) / 2); w = MIN; }
+    if (h < MIN) { y -= Math.floor((MIN - h) / 2); h = MIN; }
+    // Clamp inside the content view.
+    x = Math.min(Math.max(0, x), Math.max(0, b.width - 1));
+    y = Math.min(Math.max(0, y), Math.max(0, b.height - 1));
+    w = Math.min(w, Math.max(1, b.width - x));
+    h = Math.min(h, Math.max(1, b.height - y));
+    tab.clicker.target = { x, y, width: w, height: h };
     this.send('tab:updated', this._summary(tab));
     return this._summary(tab);
   }
@@ -671,25 +735,59 @@ class TabManager {
     this._haltClicker(tab);
     tab.clicker.target = null;
     this.send('tab:updated', this._summary(tab));
+    this._refreshHud();
     return this._summary(tab);
   }
 
   startClicker(id) {
     const tab = this.tabs.get(id);
     if (!tab || !tab.clicker.target) return null;
-    this._haltClicker(tab);
-    const { intervalMs, maxClicks } = store.getClickerSettings();
-    const interval = Math.max(100, intervalMs);
-    tab.clicker.running = true;
+    const { maxClicks } = store.getClickerSettings();
     tab.clicker.done = 0;
     tab.clicker.max = Math.max(0, maxClicks); // 0 = unlimited
+    return this._runClicker(id, true);
+  }
 
-    const tick = () => {
+  /** Resume after a popup pause: keep the running count, re-baseline the frame. */
+  resumeClicker(id) {
+    const tab = this.tabs.get(id);
+    if (!tab || !tab.clicker.target) return null;
+    return this._runClicker(id, true);
+  }
+
+  async _runClicker(id, freshBaseline) {
+    const tab = this.tabs.get(id);
+    if (!tab || !tab.clicker.target) return null;
+    this._haltClicker(tab);
+    const { intervalMs } = store.getClickerSettings();
+    const interval = Math.max(100, intervalMs);
+    tab.clicker.running = true;
+    tab.clicker.paused = false;
+    tab.clicker.lastSample = Date.now();
+    if (freshBaseline) tab.clicker.baseLuma = await this._sampleLuma(tab);
+
+    const tick = async () => {
       const t = this.tabs.get(id);
       if (!t || !t.clicker.running) return;
-      this._dispatchClick(t);
+      // Popup/overlay guard: a modal dims the game behind it, dropping the
+      // brightness at the click target. Only sample the ACTIVE tab (capturing a
+      // hidden view would force an expensive offscreen paint) and throttle it,
+      // so this stays cheap even at a fast click interval.
+      const now = Date.now();
+      if (t.id === this.activeId && now - (t.clicker.lastSample || 0) >= DETECT_MIN_MS) {
+        t.clicker.lastSample = now;
+        const luma = await this._sampleLuma(t);
+        if (!t.clicker.running) return; // may have been stopped during the await
+        if (luma != null && t.clicker.baseLuma != null && luma < t.clicker.baseLuma * POPUP_DIM_RATIO) {
+          this._pauseClicker(id);
+          return;
+        }
+      }
+      await this._dispatchClick(t);
+      if (!t.clicker.running) return; // may have been stopped during the await
       t.clicker.done++;
-      this.send('clicker:tick', { id, done: t.clicker.done, max: t.clicker.max, running: true });
+      this.send('clicker:tick', { id, done: t.clicker.done, max: t.clicker.max, running: true, paused: false });
+      this._sendHud(); // push the new count only — no view re-stacking
       if (t.clicker.max > 0 && t.clicker.done >= t.clicker.max) {
         this.stopClicker(id);
         return;
@@ -699,17 +797,32 @@ class TabManager {
     // First click fires after one interval, giving the game a moment to settle.
     tab.clicker.timer = setTimeout(tick, interval);
     this.send('tab:updated', this._summary(tab));
+    this._refreshHud();
     return this._summary(tab);
   }
 
   stopClicker(id) {
     const tab = this.tabs.get(id);
     if (!tab) return null;
-    const was = tab.clicker.running;
+    const was = tab.clicker.running || tab.clicker.paused;
     this._haltClicker(tab);
-    if (was) this.send('clicker:tick', { id, done: tab.clicker.done, max: tab.clicker.max, running: false });
+    tab.clicker.paused = false;
+    if (was) this.send('clicker:tick', { id, done: tab.clicker.done, max: tab.clicker.max, running: false, paused: false });
     this.send('tab:updated', this._summary(tab));
+    this._refreshHud();
     return this._summary(tab);
+  }
+
+  _pauseClicker(id) {
+    const tab = this.tabs.get(id);
+    if (!tab) return;
+    if (tab.clicker.timer) { clearTimeout(tab.clicker.timer); tab.clicker.timer = null; }
+    tab.clicker.running = false;
+    tab.clicker.paused = true;
+    console.log('[clicker] paused (popup/overlay detected) on tab', id);
+    this.send('clicker:tick', { id, done: tab.clicker.done, max: tab.clicker.max, running: false, paused: true });
+    this.send('tab:updated', this._summary(tab));
+    this._refreshHud();
   }
 
   /** Clear the timer + running flag without emitting events (internal). */
@@ -721,18 +834,136 @@ class TabManager {
     if (tab && tab.clicker) tab.clicker.running = false;
   }
 
-  _dispatchClick(tab) {
+  async _dispatchClick(tab) {
     const wc = tab.view && tab.view.webContents;
-    const pt = tab.clicker && tab.clicker.target;
-    if (!wc || wc.isDestroyed() || !pt) return;
+    const r = tab.clicker && tab.clicker.target;
+    if (!wc || wc.isDestroyed() || !r) return;
+    // A fresh random point inside the selected area each time — less robotic,
+    // and tolerant of the button shifting a little between spins.
+    const x = r.x + Math.floor(Math.random() * Math.max(1, r.width));
+    const y = r.y + Math.floor(Math.random() * Math.max(1, r.height));
+    // Dispatch via CDP: it hit-tests through the browser input router and so
+    // reaches buttons inside cross-origin iframes (casino games are almost
+    // always an OOPIF), which webContents.sendInputEvent does NOT. Fall back to
+    // OS-level synthetic input if the debugger isn't available.
+    const dbg = wc.debugger;
     try {
-      wc.sendInputEvent({ type: 'mouseMove', x: pt.x, y: pt.y });
-      wc.sendInputEvent({ type: 'mouseDown', x: pt.x, y: pt.y, button: 'left', clickCount: 1 });
-      wc.sendInputEvent({ type: 'mouseUp', x: pt.x, y: pt.y, button: 'left', clickCount: 1 });
+      if (!dbg.isAttached()) dbg.attach('1.3');
+      await dbg.sendCommand('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, pointerType: 'mouse' });
+      await dbg.sendCommand('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', buttons: 1, clickCount: 1, pointerType: 'mouse' });
+      await dbg.sendCommand('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', buttons: 0, clickCount: 1, pointerType: 'mouse' });
+      return;
     } catch (err) {
-      console.error('[clicker] dispatch failed:', err.message);
+      try {
+        wc.sendInputEvent({ type: 'mouseMove', x, y });
+        wc.sendInputEvent({ type: 'mouseDown', x, y, button: 'left', clickCount: 1 });
+        wc.sendInputEvent({ type: 'mouseUp', x, y, button: 'left', clickCount: 1 });
+      } catch (e2) {
+        console.error('[clicker] dispatch failed:', e2.message);
+      }
     }
   }
+
+  /**
+   * Average luminance (0–255) of the region AROUND the click target, or null if
+   * unavailable. Sampling the target area (not the whole frame) means a bright
+   * centred modal card can't offset the dark backdrop that dims the button.
+   */
+  async _sampleLuma(tab) {
+    const wc = tab.view && tab.view.webContents;
+    const r = tab.clicker && tab.clicker.target;
+    if (!wc || wc.isDestroyed() || !r) return null;
+    try {
+      const M = 36; // margin around the target so we sample the button + surround
+      const b = this.bounds;
+      const x = Math.max(0, r.x - M);
+      const y = Math.max(0, r.y - M);
+      const width = Math.max(1, Math.min(r.width + 2 * M, b.width - x));
+      const height = Math.max(1, Math.min(r.height + 2 * M, b.height - y));
+      const img = await wc.capturePage({ x, y, width, height });
+      if (img.isEmpty()) return null;
+      const small = img.resize({ width: Math.min(40, width), quality: 'good' });
+      const buf = small.getBitmap(); // BGRA
+      if (!buf || !buf.length) return null;
+      let sum = 0;
+      let n = 0;
+      for (let i = 0; i + 3 < buf.length; i += 4) {
+        sum += 0.299 * buf[i + 2] + 0.587 * buf[i + 1] + 0.114 * buf[i];
+        n++;
+      }
+      return n ? sum / n : null;
+    } catch (_e) {
+      return null; // background tabs / timing can refuse capture — skip the guard
+    }
+  }
+
+  // ---- Auto-clicker HUD (floating status panel over the active tab) --------
+
+  _ensureHud() {
+    if (this._hud) return this._hud;
+    const hud = new WebContentsView({
+      webPreferences: {
+        preload: CLICKER_HUD_PRELOAD,
+        contextIsolation: true,
+        sandbox: false,
+        backgroundThrottling: false
+      }
+    });
+    try { hud.setBackgroundColor('#00000000'); } catch (_e) {}
+    hud.webContents.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(CLICKER_HUD_HTML)).catch(() => {});
+    this._hud = hud;
+    this._hudAttached = false;
+    return hud;
+  }
+
+  /** Reflect the active tab's clicker state in the floating HUD. */
+  _refreshHud() {
+    const tab = this.tabs.get(this.activeId);
+    const c = tab && tab.clicker;
+    if (this._pick || !c || (!c.running && !c.paused)) { this._hideHud(); return; }
+    const hud = this._ensureHud();
+    this._hudTabId = tab.id;
+    if (!this._hudAttached) {
+      try { this.mainWindow.contentView.addChildView(hud); } catch (_e) {}
+      this._hudAttached = true;
+    } else {
+      // Keep it on top of any tab views added since.
+      try { this.mainWindow.contentView.removeChildView(hud); this.mainWindow.contentView.addChildView(hud); } catch (_e) {}
+    }
+    const w = 212;
+    const h = 92;
+    const m = 14;
+    const b = this.bounds;
+    hud.setBounds({ x: b.x + b.width - w - m, y: b.y + m, width: w, height: h });
+    hud.setVisible(true);
+    this._sendHud();
+  }
+
+  _sendHud() {
+    if (!this._hud || !this._hudAttached) return;
+    const tab = this.tabs.get(this._hudTabId);
+    const c = tab && tab.clicker;
+    if (!c) return;
+    try {
+      this._hud.webContents.send('hud:update', {
+        running: Boolean(c.running),
+        paused: Boolean(c.paused),
+        done: c.done,
+        max: c.max,
+        label: (tab.location && tab.location.label) || 'Tab'
+      });
+    } catch (_e) {}
+  }
+
+  _hideHud() {
+    if (this._hud && this._hudAttached) {
+      try { this.mainWindow.contentView.removeChildView(this._hud); } catch (_e) {}
+      this._hudAttached = false;
+    }
+  }
+
+  hudStop() { if (this._hudTabId != null) this.stopClicker(this._hudTabId); }
+  hudResume() { if (this._hudTabId != null) this.resumeClicker(this._hudTabId); }
 
   // ---- Exit IP verification ----------------------------------------------
 
