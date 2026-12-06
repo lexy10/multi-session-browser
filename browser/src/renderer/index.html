@@ -51,6 +51,10 @@
       <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3"/></svg>
       <span>Check IP</span>
     </button>
+    <button id="clicker-btn" class="pill-btn" title="Auto-clicker for this tab">
+      <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3v4"/><path d="M5 9H3"/><path d="M5 5 7 7"/><path d="M12 10l9 4-4 2-2 4-3-10z"/></svg>
+      <span id="clicker-btn-label">Auto-click</span>
+    </button>
   </div>
 
   <!-- Identity bar -->
@@ -85,6 +89,45 @@
       <div class="modal-actions">
         <button id="newtab-cancel" class="ghost-btn">Cancel</button>
         <button id="newtab-create" class="primary-btn">Open Tab</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Auto-clicker (per-tab) -->
+  <div id="clicker-modal" class="modal hidden">
+    <div class="modal-card">
+      <h2>Auto-Clicker</h2>
+      <p class="muted card-sub" id="clicker-tabname">This tab</p>
+
+      <div class="clicker-target-row">
+        <div>
+          <div class="clicker-target-label">Click point</div>
+          <div class="clicker-target-val" id="clicker-target">Not set</div>
+        </div>
+        <div class="clicker-target-btns">
+          <button id="clicker-pick" class="ghost-btn" type="button">Pick button…</button>
+          <button id="clicker-clear" class="mini-btn" type="button">Clear</button>
+        </div>
+      </div>
+
+      <div class="settings-grid">
+        <div class="field">
+          <label for="clicker-interval">Interval (seconds)</label>
+          <input id="clicker-interval" type="number" min="0.1" step="0.1" value="3" />
+        </div>
+        <div class="field">
+          <label for="clicker-count">Number of clicks</label>
+          <input id="clicker-count" type="number" min="0" step="1" value="0" />
+          <span class="muted" style="font-size:11px;margin-top:2px;">0 = keep clicking until you stop</span>
+        </div>
+      </div>
+
+      <div class="clicker-status" id="clicker-status">Idle</div>
+      <p class="muted warn" id="clicker-error"></p>
+
+      <div class="modal-actions">
+        <button id="clicker-close" class="ghost-btn" type="button">Close</button>
+        <button id="clicker-toggle" class="primary-btn" type="button">Start</button>
       </div>
     </div>
   </div>

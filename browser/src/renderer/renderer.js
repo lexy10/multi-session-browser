@@ -75,8 +75,11 @@ function renderActive() {
   if (!t) {
     loc.textContent = '—'; ses.textContent = 'session: —'; ip.textContent = 'IP: —';
     gg.textContent = 'geo: —'; fp.textContent = 'fp: —'; warn.textContent = '';
+    renderClickerButton();
     return;
   }
+  renderClickerButton();
+  if (!$('#clicker-modal').classList.contains('hidden')) refreshClickerUI(t);
   fp.textContent = t.fingerprint ? `fp: ${t.fingerprint.label}` : 'fp: real device';
   loc.textContent = t.location.direct ? '⚠ Direct (no proxy)' : `📍 ${t.location.label}`;
   ses.textContent = 'session: ' + (t.sessionId || '—');
@@ -515,6 +518,113 @@ function openAuditDetail(a) {
 }
 
 // ---------- wiring ----------
+// ---------- auto-clicker ----------
+let clickerPickPending = false;
+
+async function openClicker() {
+  const t = activeTab();
+  if (!t) return;
+  $('#clicker-tabname').textContent = t.title || t.location.label || 'This tab';
+  $('#clicker-error').textContent = '';
+  try {
+    const s = await window.api.clicker.getSettings();
+    $('#clicker-interval').value = s.intervalMs / 1000;
+    $('#clicker-count').value = s.maxClicks;
+  } catch (_e) {}
+  refreshClickerUI(t);
+  openModal('#clicker-modal');
+}
+
+function closeClicker() { closeModal('#clicker-modal'); }
+
+function clickerOf(t) {
+  return (t && t.clicker) || { hasTarget: false, running: false, done: 0, max: 0, target: null };
+}
+
+function refreshClickerUI(t) {
+  if (!t) t = activeTab();
+  const c = clickerOf(t);
+  $('#clicker-target').textContent = c.hasTarget ? `(${c.target.x}, ${c.target.y})` : 'Not set';
+  $('#clicker-clear').disabled = !c.hasTarget;
+  const toggle = $('#clicker-toggle');
+  toggle.textContent = c.running ? 'Stop' : 'Start';
+  toggle.classList.toggle('danger', c.running);
+  toggle.disabled = !c.hasTarget && !c.running;
+  setClickerStatus(c);
+}
+
+function setClickerStatus(c) {
+  const box = $('#clicker-status');
+  if (!box) return;
+  if (c.running) {
+    box.textContent = c.max > 0 ? `Clicking… ${c.done} / ${c.max}` : `Clicking… ${c.done}`;
+    box.className = 'clicker-status running';
+  } else if (c.done > 0) {
+    box.textContent = `Stopped after ${c.done} click${c.done === 1 ? '' : 's'}`;
+    box.className = 'clicker-status';
+  } else {
+    box.textContent = c.hasTarget ? 'Ready' : 'Pick a button to begin';
+    box.className = 'clicker-status';
+  }
+}
+
+async function saveClickerFromInputs() {
+  const intervalSec = parseFloat($('#clicker-interval').value);
+  const count = parseInt($('#clicker-count').value, 10);
+  const patch = {
+    intervalMs: Math.round((Number.isFinite(intervalSec) ? intervalSec : 3) * 1000),
+    maxClicks: Number.isFinite(count) ? count : 0
+  };
+  try {
+    const s = await window.api.clicker.saveSettings(patch);
+    $('#clicker-interval').value = s.intervalMs / 1000;
+    $('#clicker-count').value = s.maxClicks;
+    return s;
+  } catch (_e) { return null; }
+}
+
+async function pickClickerTarget() {
+  const t = activeTab();
+  if (!t) return;
+  clickerPickPending = true;
+  closeClicker();              // reveal the page so the picker overlay sits on top
+  await window.api.clicker.pick(t.id);
+}
+
+async function clearClickerTarget() {
+  const t = activeTab();
+  if (!t) return;
+  await window.api.clicker.clearTarget(t.id);
+  refreshClickerUI();
+}
+
+async function toggleClicker() {
+  const t = activeTab();
+  if (!t) return;
+  $('#clicker-error').textContent = '';
+  const c = clickerOf(t);
+  if (c.running) {
+    await window.api.clicker.stop(t.id);
+  } else {
+    if (!c.hasTarget) { $('#clicker-error').textContent = 'Pick a button first.'; return; }
+    await saveClickerFromInputs();
+    await window.api.clicker.start(t.id);
+  }
+}
+
+function renderClickerButton() {
+  const btn = $('#clicker-btn');
+  const label = $('#clicker-btn-label');
+  if (!btn) return;
+  const c = clickerOf(activeTab());
+  btn.classList.toggle('clicking', c.running);
+  if (label) {
+    label.textContent = c.running
+      ? (c.max > 0 ? `Clicking ${c.done}/${c.max}` : `Clicking ${c.done}`)
+      : 'Auto-click';
+  }
+}
+
 function wire() {
   $('#new-tab-btn').addEventListener('click', openNewTab);
   $('#empty-new-tab').addEventListener('click', openNewTab);
@@ -591,6 +701,13 @@ function wire() {
   $('#pwd-new').addEventListener('keydown', (e) => { if (e.key === 'Enter') savePwd(); });
   $('#pwd-confirm').addEventListener('keydown', (e) => { if (e.key === 'Enter') savePwd(); });
 
+  // auto-clicker
+  $('#clicker-btn').addEventListener('click', openClicker);
+  $('#clicker-close').addEventListener('click', closeClicker);
+  $('#clicker-pick').addEventListener('click', pickClickerTarget);
+  $('#clicker-clear').addEventListener('click', clearClickerTarget);
+  $('#clicker-toggle').addEventListener('click', toggleClicker);
+
   // login / lock
   $('#login-form').addEventListener('submit', submitLogin);
   $('#lock-logout').addEventListener('click', () => window.api.logout());
@@ -624,6 +741,24 @@ function wire() {
     await refreshAuth();
     applyRole();
   });
+  window.api.on('clicker:tick', ({ id, done, max, running }) => {
+    const t = findTab(id);
+    if (t) { t.clicker = Object.assign(clickerOf(t), { done, max, running }); }
+    if (id === state.activeId) {
+      if (!$('#clicker-modal').classList.contains('hidden')) {
+        setClickerStatus(clickerOf(t));
+        refreshClickerUI(t);
+      }
+      renderClickerButton();
+    }
+  });
+  window.api.on('clicker:pickend', ({ id }) => {
+    if (clickerPickPending && id === state.activeId) {
+      clickerPickPending = false;
+      openClicker();
+    }
+  });
+
   window.api.on('lock:required', () => showAdminLock());
   window.api.on('lock:cleared', () => hideAdminLock());
   window.api.on('settings:changed', () => { refreshAuth(); });

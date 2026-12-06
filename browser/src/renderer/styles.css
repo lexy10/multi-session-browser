@@ -394,3 +394,15 @@ button { font-family: inherit; transition: background .12s ease, border-color .1
 .ad-val { flex: 1; min-width: 0; font-size: 13px; color: var(--text); line-height: 1.5; word-break: break-word; }
 
 .hidden { display: none !important; }
+
+/* ---- Auto-clicker ---- */
+.pill-btn.clicking { border-color: var(--accent); background: var(--accent-soft); color: var(--accent-strong); font-weight: 600; }
+.pill-btn.clicking svg { color: var(--accent-strong); }
+.clicker-target-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 10px 0 14px; padding: 10px 12px; background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px; }
+.clicker-target-label { font-size: 11px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
+.clicker-target-val { font-size: 15px; font-weight: 600; font-variant-numeric: tabular-nums; margin-top: 2px; }
+.clicker-target-btns { display: flex; gap: 8px; align-items: center; }
+.clicker-status { margin: 12px 0 2px; padding: 8px 12px; border-radius: 8px; font-size: 13px; font-weight: 500; background: var(--surface-2); color: var(--text); border: 1px solid var(--border); }
+.clicker-status.running { background: var(--accent-soft); color: var(--accent-strong); border-color: var(--accent); }
+.primary-btn.danger { background: var(--danger); }
+.primary-btn.danger:hover { filter: brightness(0.92); }

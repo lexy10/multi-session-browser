@@ -48,6 +48,16 @@ contextBridge.exposeInMainWorld('api', {
     audit: (params) => ipcRenderer.invoke('admin:audit:list', params)
   },
 
+  // ---- auto-clicker ----
+  clicker: {
+    getSettings: () => ipcRenderer.invoke('clicker:getSettings'),
+    saveSettings: (patch) => ipcRenderer.invoke('clicker:saveSettings', patch),
+    pick: (id) => ipcRenderer.invoke('clicker:pick', { id }),
+    start: (id) => ipcRenderer.invoke('clicker:start', { id }),
+    stop: (id) => ipcRenderer.invoke('clicker:stop', { id }),
+    clearTarget: (id) => ipcRenderer.invoke('clicker:clearTarget', { id })
+  },
+
   // ---- native menus ----
   showAppMenu: (pos) => ipcRenderer.invoke('menu:app', pos),
   showTabMenu: (id, pos) => ipcRenderer.invoke('menu:tab', { id, pos }),
@@ -62,7 +72,8 @@ contextBridge.exposeInMainWorld('api', {
     const allowed = [
       'tab:created', 'tab:updated', 'tab:closed', 'tab:activated',
       'menu:action', 'lock:required', 'lock:cleared',
-      'auth:required', 'auth:changed', 'settings:changed'
+      'auth:required', 'auth:changed', 'settings:changed',
+      'clicker:tick', 'clicker:pickend'
     ];
     if (!allowed.includes(channel)) return () => {};
     const listener = (_e, payload) => cb(payload);

@@ -1,7 +1,8 @@
 'use strict';
 
 const crypto = require('crypto');
-const { WebContentsView, session: electronSession, net } = require('electron');
+const path = require('path');
+const { WebContentsView, session: electronSession, net, ipcMain } = require('electron');
 const geo = require('./geo');
 const proxyManager = require('./proxyManager');
 const fingerprint = require('./fingerprint');
@@ -19,6 +20,23 @@ const CHROME_UA = (() => {
 })();
 const NEW_TAB_URL = 'https://ipinfo.io/json';
 const IP_CHECK_URL = 'https://ipinfo.io/json';
+
+// ---- Auto-clicker picker overlay ------------------------------------------
+// A transparent, crosshair-cursor layer shown over a tab so the user can point
+// at the on-screen button they want auto-clicked. Loaded as a data URL into a
+// throwaway WebContentsView stacked above the tab.
+const CLICKER_OVERLAY_PRELOAD = path.join(__dirname, 'clickerOverlayPreload.js');
+const CLICKER_OVERLAY_HTML = `<!doctype html><html><head><meta charset="utf-8"><style>
+  html,body{margin:0;height:100%;width:100%;overflow:hidden;cursor:crosshair;
+    background:rgba(10,12,20,0.10);}
+  #banner{position:fixed;top:14px;left:50%;transform:translateX(-50%);
+    font:600 13px/1.4 -apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;color:#fff;
+    background:rgba(18,20,30,0.94);padding:9px 15px;border-radius:9px;
+    box-shadow:0 6px 20px rgba(0,0,0,.35);pointer-events:none;white-space:nowrap;}
+  #banner b{color:#7dd3fc;}
+</style></head><body>
+  <div id="banner">&#127919; Click the button to auto-click &nbsp;&middot;&nbsp; <b>Esc</b> to cancel</div>
+</body></html>`;
 
 const ALLOWED_PERMISSIONS = ['geolocation', 'fullscreen', 'clipboard-sanitized-write', 'clipboard-read'];
 
@@ -82,6 +100,20 @@ class TabManager {
     this.mainWindow = mainWindow;
     this.send = sendToRenderer || (() => {});
     setDataSaverLevel('balanced');
+
+    // Click-point picker overlay reports the chosen coordinate (or a cancel).
+    ipcMain.on('clicker:picked', (_e, pt) => {
+      if (!this._pick) return;
+      const id = this._pick.id;
+      this._teardownPick();
+      if (pt && typeof pt.x === 'number' && typeof pt.y === 'number') this.setClickTarget(id, pt);
+      this.send('clicker:pickend', { id, picked: true });
+    });
+    ipcMain.on('clicker:pickcancel', () => {
+      const id = this._pick && this._pick.id;
+      this._teardownPick();
+      if (id != null) this.send('clicker:pickend', { id, picked: false });
+    });
   }
 
   setDataSaver(level) {
@@ -221,6 +253,7 @@ class TabManager {
   async newFingerprint(id) {
     const tab = this.tabs.get(id);
     if (!tab || tab.location.direct) return this._summary(tab);
+    this._haltClicker(tab); // page reloads under a new fingerprint — don't blind-click
     tab.fpSeed = fingerprint.newSeed();
     tab.fingerprint = fingerprint.generateFingerprint(tab.fpSeed, { lang: tab.location.lang });
     const dbg = tab.view.webContents.debugger;
@@ -321,7 +354,8 @@ class TabManager {
       title: location.label,
       url,
       loading: false,
-      exitIp: null
+      exitIp: null,
+      clicker: { target: null, running: false, timer: null, done: 0, max: 0 }
     };
     this.tabs.set(id, tab);
     this.order.push(id);
@@ -432,6 +466,9 @@ class TabManager {
     const tab = this.tabs.get(id);
     if (!tab) return;
 
+    this._haltClicker(tab);
+    if (this._pick && this._pick.id === id) this._teardownPick();
+
     this.tabs.delete(id);
     this.order = this.order.filter((t) => t !== id);
 
@@ -456,6 +493,7 @@ class TabManager {
   async rotate(id) {
     const tab = this.tabs.get(id);
     if (!tab || tab.location.direct) return this._summary(tab);
+    this._haltClicker(tab); // new IP reloads the page — don't blind-click
 
     const oldLocal = tab.localProxyUrl;
     try {
@@ -479,6 +517,7 @@ class TabManager {
   async switchToDirect(id) {
     const tab = this.tabs.get(id);
     if (!tab || tab.location.direct) return this._summary(tab);
+    this._haltClicker(tab); // page reloads without the proxy — don't blind-click
 
     const target = tab.url && !tab.url.startsWith('data:') ? tab.url : NEW_TAB_URL;
     try { await tab.session.setProxy({ mode: 'direct' }); } catch (_e) {}
@@ -549,6 +588,149 @@ class TabManager {
     } else {
       tab.view.setVisible(true);
       this._applyBounds(tab);
+    }
+  }
+
+  // ---- Auto-clicker -------------------------------------------------------
+
+  getClickerSettings() { return store.getClickerSettings(); }
+  saveClickerSettings(patch) { return store.saveClickerSettings(patch); }
+
+  /** Serializable per-tab clicker state for the renderer. */
+  _clickerState(tab) {
+    const c = tab && tab.clicker;
+    return {
+      hasTarget: Boolean(c && c.target),
+      target: c && c.target ? { x: c.target.x, y: c.target.y } : null,
+      running: Boolean(c && c.running),
+      done: c ? c.done : 0,
+      max: c ? c.max : 0
+    };
+  }
+
+  /**
+   * Show a transparent overlay over the tab so the user can click the button
+   * they want auto-clicked. The overlay fills the content view's exact bounds,
+   * so the captured clientX/clientY is the coordinate we later replay with
+   * sendInputEvent — which works for canvas/video games and real DOM alike.
+   */
+  async startClickPick(id) {
+    const tab = this.tabs.get(id);
+    if (!tab) return { ok: false, error: 'no such tab' };
+    if (this.activeId !== id) this.activateTab(id);
+    this._teardownPick();
+
+    const overlay = new WebContentsView({
+      webPreferences: {
+        preload: CLICKER_OVERLAY_PRELOAD,
+        contextIsolation: true,
+        sandbox: false,
+        backgroundThrottling: false
+      }
+    });
+    try { overlay.setBackgroundColor('#00000000'); } catch (_e) {}
+    this.mainWindow.contentView.addChildView(overlay); // stacks on top of the tab
+    overlay.setBounds(this.bounds);
+    overlay.setVisible(true);
+    this._pick = { id, overlay };
+    try {
+      await overlay.webContents.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(CLICKER_OVERLAY_HTML));
+      overlay.webContents.focus();
+    } catch (_e) {
+      this._teardownPick();
+      return { ok: false, error: 'overlay failed' };
+    }
+    return { ok: true };
+  }
+
+  _teardownPick() {
+    if (!this._pick) return;
+    const { overlay } = this._pick;
+    this._pick = null;
+    try { this.mainWindow.contentView.removeChildView(overlay); } catch (_e) {}
+    try { overlay.webContents.destroy(); } catch (_e) {}
+    const active = this.tabs.get(this.activeId);
+    if (active) { active.view.setVisible(true); this._applyBounds(active); }
+  }
+
+  setClickTarget(id, pt) {
+    const tab = this.tabs.get(id);
+    if (!tab) return null;
+    const b = this.bounds;
+    tab.clicker.target = {
+      x: Math.min(Math.max(0, Math.round(pt.x)), Math.max(0, b.width - 1)),
+      y: Math.min(Math.max(0, Math.round(pt.y)), Math.max(0, b.height - 1))
+    };
+    this.send('tab:updated', this._summary(tab));
+    return this._summary(tab);
+  }
+
+  clearClickTarget(id) {
+    const tab = this.tabs.get(id);
+    if (!tab) return null;
+    this._haltClicker(tab);
+    tab.clicker.target = null;
+    this.send('tab:updated', this._summary(tab));
+    return this._summary(tab);
+  }
+
+  startClicker(id) {
+    const tab = this.tabs.get(id);
+    if (!tab || !tab.clicker.target) return null;
+    this._haltClicker(tab);
+    const { intervalMs, maxClicks } = store.getClickerSettings();
+    const interval = Math.max(100, intervalMs);
+    tab.clicker.running = true;
+    tab.clicker.done = 0;
+    tab.clicker.max = Math.max(0, maxClicks); // 0 = unlimited
+
+    const tick = () => {
+      const t = this.tabs.get(id);
+      if (!t || !t.clicker.running) return;
+      this._dispatchClick(t);
+      t.clicker.done++;
+      this.send('clicker:tick', { id, done: t.clicker.done, max: t.clicker.max, running: true });
+      if (t.clicker.max > 0 && t.clicker.done >= t.clicker.max) {
+        this.stopClicker(id);
+        return;
+      }
+      t.clicker.timer = setTimeout(tick, interval);
+    };
+    // First click fires after one interval, giving the game a moment to settle.
+    tab.clicker.timer = setTimeout(tick, interval);
+    this.send('tab:updated', this._summary(tab));
+    return this._summary(tab);
+  }
+
+  stopClicker(id) {
+    const tab = this.tabs.get(id);
+    if (!tab) return null;
+    const was = tab.clicker.running;
+    this._haltClicker(tab);
+    if (was) this.send('clicker:tick', { id, done: tab.clicker.done, max: tab.clicker.max, running: false });
+    this.send('tab:updated', this._summary(tab));
+    return this._summary(tab);
+  }
+
+  /** Clear the timer + running flag without emitting events (internal). */
+  _haltClicker(tab) {
+    if (tab && tab.clicker && tab.clicker.timer) {
+      clearTimeout(tab.clicker.timer);
+      tab.clicker.timer = null;
+    }
+    if (tab && tab.clicker) tab.clicker.running = false;
+  }
+
+  _dispatchClick(tab) {
+    const wc = tab.view && tab.view.webContents;
+    const pt = tab.clicker && tab.clicker.target;
+    if (!wc || wc.isDestroyed() || !pt) return;
+    try {
+      wc.sendInputEvent({ type: 'mouseMove', x: pt.x, y: pt.y });
+      wc.sendInputEvent({ type: 'mouseDown', x: pt.x, y: pt.y, button: 'left', clickCount: 1 });
+      wc.sendInputEvent({ type: 'mouseUp', x: pt.x, y: pt.y, button: 'left', clickCount: 1 });
+    } catch (err) {
+      console.error('[clicker] dispatch failed:', err.message);
     }
   }
 
@@ -631,6 +813,7 @@ class TabManager {
       proxyError: tab.proxyError,
       exitIp: tab.exitIp,
       fingerprint: tab.fingerprint ? { label: tab.fingerprint.label } : null,
+      clicker: this._clickerState(tab),
       active: tab.id === this.activeId
     };
   }
