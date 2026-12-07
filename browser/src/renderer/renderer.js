@@ -171,6 +171,7 @@ async function refreshAuth() {
   state.user = s.user;
   state.hasProxy = s.hasProxy;
   state.backendUrl = s.backendUrl;
+  state.standalone = Boolean(s.standalone);
   updateUserChip();
 }
 
@@ -208,10 +209,18 @@ let searchTimerA = null;
 
 function applyRole() {
   $('#admin-btn').classList.toggle('hidden', !isAdmin());
+  if (state.standalone) {
+    // Backend-only tabs have no data offline — leave just the Aviary (settings).
+    $('#seg-users').classList.add('hidden');
+    $('#seg-audit').classList.add('hidden');
+    $('#admin-btn').title = 'Proxy settings';
+    $('#admin-btn').textContent = 'Settings';
+  }
 }
 
 function openAdmin(section = 'users') {
   if (!isAdmin()) return;
+  if (state.standalone) section = 'settings'; // only the Aviary is available offline
   $('#admin-screen').classList.remove('hidden');
   window.api.setOverlay(true);
   showSection(section);
@@ -389,6 +398,7 @@ const histState = { mode: 'mine', userId: null, page: 1, q: '', pages: 1 };
 let searchTimerH = null;
 
 function openHistory() {
+  if (state.standalone) return; // no backend history in standalone mode
   histState.mode = 'mine'; histState.userId = null; histState.page = 1; histState.q = '';
   $('#history-title').textContent = 'History';
   $('#hclear').classList.remove('hidden');

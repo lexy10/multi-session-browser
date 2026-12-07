@@ -18,6 +18,19 @@ let browserStarted = false;
 let currentUser = null; // { id, username, role }
 let locked = false;
 
+// Standalone mode: this build runs fully offline — no login, no backend. Decodo
+// proxy config lives in the local store; the Admin console stays reachable for
+// the Aviary (proxy settings) only. Flip to false to restore backend/login.
+const STANDALONE = true;
+
+/** Load the locally-stored Decodo proxy config into the in-memory remoteConfig. */
+function applyLocalConfig() {
+  const cfg = store.getLocalProxyConfig();
+  remoteConfig.set(cfg);
+  tabManager.setDataSaver(cfg.dataSaver || 'balanced');
+  return cfg;
+}
+
 function createMainWindow() {
   mainWindow = new BrowserWindow({
     width: 1360,
@@ -36,7 +49,7 @@ function createMainWindow() {
   });
   mainWindow.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'));
   tabManager.init(mainWindow, sendToRenderer);
-  tabManager.onNav = (entry) => { backend.recordHistory(entry).catch(() => {}); };
+  if (!STANDALONE) tabManager.onNav = (entry) => { backend.recordHistory(entry).catch(() => {}); };
   mainWindow.on('closed', () => { mainWindow = null; });
 }
 
@@ -140,7 +153,8 @@ ipcMain.handle('auth:logout', async () => { await doLogout(); return { ok: true 
 ipcMain.handle('auth:state', () => ({
   user: currentUser,
   locked,
-  backendUrl: backend.baseUrl(),
+  standalone: STANDALONE,
+  backendUrl: STANDALONE ? '' : backend.baseUrl(),
   hasProxy: remoteConfig.hasCredentials()
 }));
 
@@ -208,8 +222,36 @@ ipcMain.handle('admin:users:list', adminCall((params) => backend.listUsers(param
 ipcMain.handle('admin:users:create', adminCall((dto) => backend.createUser(dto)));
 ipcMain.handle('admin:users:update', adminCall(({ id, dto }) => backend.updateUser(id, dto)));
 ipcMain.handle('admin:users:delete', adminCall(({ id }) => backend.deleteUser(id)));
-ipcMain.handle('admin:settings:get', adminCall(() => backend.getSettings()));
+ipcMain.handle('admin:settings:get', adminCall(() => {
+  if (STANDALONE) {
+    const c = store.getLocalProxyConfig();
+    return {
+      username: c.username,
+      hasPassword: Boolean(c.password),
+      endpoint: c.endpoint,
+      sessionDuration: c.sessionDuration,
+      autoCountry: c.autoCountry,
+      autoCity: c.autoCity,
+      dataSaver: c.dataSaver,
+      globalLock: false
+    };
+  }
+  return backend.getSettings();
+}));
 ipcMain.handle('admin:settings:update', adminCall(async (dto) => {
+  if (STANDALONE) {
+    store.saveLocalProxyConfig({
+      username: dto.decodoUsername,
+      password: dto.decodoPassword, // undefined keeps the stored password
+      endpoint: dto.endpoint,
+      sessionDuration: dto.sessionDuration,
+      autoCountry: dto.autoCountry,
+      autoCity: dto.autoCity,
+      dataSaver: dto.dataSaver
+    });
+    applyLocalConfig();
+    return { ok: true };
+  }
   const res = await backend.updateSettings(dto);
   // Reflect the change on this (admin's) client immediately.
   try {
@@ -236,7 +278,7 @@ ipcMain.handle('menu:app', (_e, pos) => {
   const dsItem = (label, level) => ({ label, type: 'radio', checked: ds === level, click: () => tabManager.setDataSaver(level) });
   const items = [
     { label: 'New Tab…', accelerator: 'CmdOrCtrl+T', click: () => sendMenuAction('newTab') },
-    { label: 'History', accelerator: 'CmdOrCtrl+Y', click: () => sendMenuAction('history') },
+    ...(STANDALONE ? [] : [{ label: 'History', accelerator: 'CmdOrCtrl+Y', click: () => sendMenuAction('history') }]),
     { type: 'separator' },
     {
       label: `Data Saver: ${ds.charAt(0).toUpperCase() + ds.slice(1)}`,
@@ -251,16 +293,18 @@ ipcMain.handle('menu:app', (_e, pos) => {
   if (isAdmin()) {
     items.push(
       { type: 'separator' },
-      { label: 'Open Admin Console', click: () => sendMenuAction('users') }
+      { label: STANDALONE ? 'Proxy Settings' : 'Open Admin Console', click: () => sendMenuAction(STANDALONE ? 'settings' : 'users') }
     );
   }
   items.push(
     { type: 'separator' },
     { label: 'Close All Tabs', click: () => tabManager.closeEveryTab() },
-    { label: 'Clear Caches (keep logins)', click: () => clearCachesWithInfo() },
+    { label: 'Clear Caches', click: () => clearCachesWithInfo() },
     { label: 'Wipe All Data…', click: () => wipeAllWithConfirm() },
-    { type: 'separator' },
-    { label: currentUser ? `Log out (${currentUser.username})` : 'Log out', click: () => doLogout() }
+    ...(STANDALONE ? [] : [
+      { type: 'separator' },
+      { label: currentUser ? `Log out (${currentUser.username})` : 'Log out', click: () => doLogout() }
+    ])
   );
   Menu.buildFromTemplate(items).popup({ window: mainWindow, x: pos && Math.round(pos.x), y: pos && Math.round(pos.y) });
 });
@@ -318,8 +362,7 @@ function buildAppMenu() {
         { label: 'New Tab', accelerator: 'CmdOrCtrl+T', click: () => sendMenuAction('newTab') },
         { label: 'Close Tab', accelerator: 'CmdOrCtrl+W', click: () => tabManager.closeTab(tabManager.activeId) },
         { type: 'separator' },
-        { label: 'Log Out', click: () => doLogout() },
-        { type: 'separator' },
+        ...(STANDALONE ? [] : [{ label: 'Log Out', click: () => doLogout() }, { type: 'separator' }]),
         isMac ? { role: 'close' } : { role: 'quit' }
       ]
     },
@@ -332,7 +375,7 @@ function buildAppMenu() {
         { label: 'Forward', accelerator: isMac ? 'Cmd+Right' : 'Alt+Right', click: () => tabManager.goForward(tabManager.activeId) },
         { type: 'separator' },
         { label: 'Focus Address Bar', accelerator: 'CmdOrCtrl+L', click: () => sendMenuAction('focusAddress') },
-        { label: 'History', accelerator: 'CmdOrCtrl+Y', click: () => sendMenuAction('history') },
+        ...(STANDALONE ? [] : [{ label: 'History', accelerator: 'CmdOrCtrl+Y', click: () => sendMenuAction('history') }]),
         { label: 'Toggle Light / Dark', accelerator: 'CmdOrCtrl+D', click: () => sendMenuAction('toggleTheme') },
         { type: 'separator' },
         { role: 'togglefullscreen' }
@@ -346,6 +389,9 @@ function buildAppMenu() {
 
 app.whenReady().then(async () => {
   console.log('[main] app ready');
+  // In standalone mode there is no login; present a local admin from the start
+  // so the renderer never flashes the login screen before did-finish-load.
+  if (STANDALONE) currentUser = { id: 'local', username: 'local', role: 'ADMIN' };
   if (process.platform === 'darwin' && app.dock && fs.existsSync(ICON_PATH)) {
     try { app.dock.setIcon(nativeImage.createFromPath(ICON_PATH)); } catch (_e) {}
   }
@@ -356,6 +402,16 @@ app.whenReady().then(async () => {
 
   mainWindow.webContents.once('did-finish-load', async () => {
     console.log('[main] renderer loaded');
+    if (STANDALONE) {
+      // No backend, no login: load local proxy config and open straight into
+      // browsing. A synthetic local admin keeps the Aviary (settings) reachable.
+      applyLocalConfig();
+      currentUser = { id: 'local', username: 'local', role: 'ADMIN' };
+      buildAppMenu();
+      sendToRenderer('auth:changed', { user: currentUser });
+      await ensureStarted();
+      return;
+    }
     // Try to resume a saved session; otherwise ask the renderer to show login.
     const saved = store.getToken();
     if (saved) {
