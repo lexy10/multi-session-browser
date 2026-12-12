@@ -24,10 +24,11 @@ window.addEventListener('DOMContentLoaded', () => {
     count.textContent = s && typeof s.done === 'number' ? String(s.done) : '0';
     if (paused) {
       sub.textContent = 'Check the game, then Resume';
-    } else if (s && s.max > 0) {
-      sub.textContent = `of ${s.max}` + (s.label ? ` · ${s.label}` : '');
     } else {
-      sub.textContent = s && s.label ? s.label : 'on this tab';
+      const parts = [];
+      if (s && s.max > 0) parts.push(`of ${s.max} this tab`);
+      if (s && typeof s.sessionDone === 'number') parts.push(`${s.sessionDone} session`);
+      sub.textContent = parts.length ? parts.join(' · ') : (s && s.label ? s.label : 'on this tab');
     }
   });
 }, { once: true });

@@ -35,8 +35,8 @@ function createMainWindow() {
   mainWindow = new BrowserWindow({
     width: 1360,
     height: 860,
-    minWidth: 900,
-    minHeight: 600,
+    minWidth: 480,
+    minHeight: 380,
     backgroundColor: '#f3f5f7',
     title: 'Multi Proxy Browser',
     icon: fs.existsSync(ICON_PATH) ? ICON_PATH : undefined,
@@ -184,11 +184,11 @@ ipcMain.handle('tabs:list', () => tabManager.listSummaries());
 // ---- auto-clicker ----
 ipcMain.handle('clicker:getSettings', () => tabManager.getClickerSettings());
 ipcMain.handle('clicker:saveSettings', (_e, patch) => tabManager.saveClickerSettings(patch || {}));
-ipcMain.handle('clicker:pick', (_e, { id }) => tabManager.startClickPick(id));
+ipcMain.handle('clicker:pick', (_e, { id, role }) => tabManager.startClickPick(id, role));
 ipcMain.handle('clicker:start', (_e, { id }) => tabManager.startClicker(id));
 ipcMain.handle('clicker:resume', (_e, { id }) => tabManager.resumeClicker(id));
 ipcMain.handle('clicker:stop', (_e, { id }) => tabManager.stopClicker(id));
-ipcMain.handle('clicker:clearTarget', (_e, { id }) => tabManager.clearClickTarget(id));
+ipcMain.handle('clicker:clearTargets', (_e, { id }) => tabManager.clearClickTargets(id));
 ipcMain.on('tabs:setContentBounds', (_e, rect) => tabManager.setContentBounds(rect));
 ipcMain.on('ui:openExternal', (_e, url) => { if (/^https?:\/\//i.test(url)) shell.openExternal(url); });
 ipcMain.on('ui:setOverlay', (_e, on) => { if (!locked) tabManager.setOverlayMode(Boolean(on)); });

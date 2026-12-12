@@ -2,7 +2,7 @@
 
 const crypto = require('crypto');
 const path = require('path');
-const { WebContentsView, session: electronSession, net, ipcMain } = require('electron');
+const { WebContentsView, session: electronSession, net, ipcMain, powerSaveBlocker } = require('electron');
 const geo = require('./geo');
 const proxyManager = require('./proxyManager');
 const fingerprint = require('./fingerprint');
@@ -49,7 +49,11 @@ const POPUP_DIM_RATIO = 0.8;
 
 // Minimum gap between popup-detection screen captures. capturePage is the
 // clicker's only heavy call, so we throttle it well below a fast click interval.
-const DETECT_MIN_MS = 2000;
+const DETECT_MIN_MS = 1500;
+
+// How similar a target area must look to its recorded button snapshot (0..1) to
+// count as "that button is on screen right now" and be auto-clicked.
+const MATCH_THRESH = 0.9;
 
 // Floating status HUD shown over the active tab while it is clicking.
 const CLICKER_HUD_PRELOAD = path.join(__dirname, 'clickerHudPreload.js');
@@ -145,11 +149,12 @@ class TabManager {
     setDataSaverLevel('balanced');
 
     // Click-point picker overlay reports the chosen coordinate (or a cancel).
-    ipcMain.on('clicker:picked', (_e, pt) => {
+    ipcMain.on('clicker:picked', async (_e, pt) => {
       if (!this._pick) return;
       const id = this._pick.id;
+      const role = this._pick.role;
       this._teardownPick();
-      if (pt && typeof pt.x === 'number' && typeof pt.y === 'number') this.setClickTarget(id, pt);
+      if (pt && typeof pt.x === 'number' && typeof pt.y === 'number') await this.addClickTarget(id, pt, role);
       this.send('clicker:pickend', { id, picked: true });
     });
     ipcMain.on('clicker:pickcancel', () => {
@@ -402,7 +407,7 @@ class TabManager {
       url,
       loading: false,
       exitIp: null,
-      clicker: { target: null, running: false, paused: false, timer: null, done: 0, max: 0, baseLuma: null, lastSample: 0 }
+      clicker: { targets: [], running: false, paused: false, timer: null, done: 0, max: 0, baseLuma: null, lastSample: 0 }
     };
     this.tabs.set(id, tab);
     this.order.push(id);
@@ -646,16 +651,21 @@ class TabManager {
   getClickerSettings() { return store.getClickerSettings(); }
   saveClickerSettings(patch) { return store.saveClickerSettings(patch); }
 
-  /** Serializable per-tab clicker state for the renderer. */
+  /** Serializable per-tab clicker state for the renderer (no ref pixels). */
   _clickerState(tab) {
     const c = tab && tab.clicker;
+    const targets = (c && c.targets) || [];
     return {
-      hasTarget: Boolean(c && c.target),
-      target: c && c.target ? { ...c.target } : null,
+      targets: targets.map((t) => ({ x: t.x, y: t.y, width: t.width, height: t.height, role: t.role })),
+      spinCount: targets.filter((t) => t.role === 'spin').length,
+      advanceCount: targets.filter((t) => t.role === 'advance').length,
+      hasSpin: targets.some((t) => t.role === 'spin'),
+      hasTarget: targets.length > 0,
       running: Boolean(c && c.running),
       paused: Boolean(c && c.paused),
       done: c ? c.done : 0,
-      max: c ? c.max : 0
+      max: c ? c.max : 0,
+      sessionDone: this._sessionClicks || 0
     };
   }
 
@@ -665,7 +675,7 @@ class TabManager {
    * the captured rect maps straight to coordinates we replay with
    * sendInputEvent — which works for canvas/video games and real DOM alike.
    */
-  async startClickPick(id) {
+  async startClickPick(id, role = 'spin') {
     const tab = this.tabs.get(id);
     if (!tab) return { ok: false, error: 'no such tab' };
     if (this.activeId !== id) this.activateTab(id);
@@ -684,7 +694,7 @@ class TabManager {
     this.mainWindow.contentView.addChildView(overlay); // stacks on top of the tab
     overlay.setBounds(this.bounds);
     overlay.setVisible(true);
-    this._pick = { id, overlay };
+    this._pick = { id, overlay, role: role === 'advance' ? 'advance' : 'spin' };
     try {
       await overlay.webContents.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(CLICKER_OVERLAY_HTML));
       overlay.webContents.focus();
@@ -706,8 +716,13 @@ class TabManager {
     this._refreshHud();
   }
 
-  /** Store the drag-selected area (clamped to the view, with a small floor). */
-  setClickTarget(id, rect) {
+  /**
+   * Add a drag-selected target and snapshot the button under it. role 'spin'
+   * replaces the single primary (clicked every cycle); role 'advance' appends a
+   * popup button (bonus / "start another roll" / continue) that is only clicked
+   * when its recorded snapshot is actually on screen.
+   */
+  async addClickTarget(id, rect, role) {
     const tab = this.tabs.get(id);
     if (!tab) return null;
     const b = this.bounds;
@@ -715,25 +730,31 @@ class TabManager {
     let y = Math.round(rect.y);
     let w = Math.round(rect.width || 0);
     let h = Math.round(rect.height || 0);
-    // A plain click (no real drag) becomes a small area so clicks still vary.
-    const MIN = 12;
+    const MIN = 12; // a plain click (no drag) becomes a small area so clicks vary
     if (w < MIN) { x -= Math.floor((MIN - w) / 2); w = MIN; }
     if (h < MIN) { y -= Math.floor((MIN - h) / 2); h = MIN; }
-    // Clamp inside the content view.
     x = Math.min(Math.max(0, x), Math.max(0, b.width - 1));
     y = Math.min(Math.max(0, y), Math.max(0, b.height - 1));
     w = Math.min(w, Math.max(1, b.width - x));
     h = Math.min(h, Math.max(1, b.height - y));
-    tab.clicker.target = { x, y, width: w, height: h };
+    const target = { x, y, width: w, height: h, role: role === 'advance' ? 'advance' : 'spin', ref: null };
+    target.ref = await this._captureRef(tab, target); // snapshot the button pixels
+    if (target.role === 'spin') {
+      tab.clicker.targets = tab.clicker.targets.filter((t) => t.role !== 'spin');
+      tab.clicker.targets.unshift(target);
+    } else {
+      tab.clicker.targets.push(target);
+    }
     this.send('tab:updated', this._summary(tab));
     return this._summary(tab);
   }
 
-  clearClickTarget(id) {
+  clearClickTargets(id) {
     const tab = this.tabs.get(id);
     if (!tab) return null;
     this._haltClicker(tab);
-    tab.clicker.target = null;
+    this._updatePowerBlocker();
+    tab.clicker.targets = [];
     this.send('tab:updated', this._summary(tab));
     this._refreshHud();
     return this._summary(tab);
@@ -741,61 +762,109 @@ class TabManager {
 
   startClicker(id) {
     const tab = this.tabs.get(id);
-    if (!tab || !tab.clicker.target) return null;
+    if (!tab || !tab.clicker.targets.length) return null;
     const { maxClicks } = store.getClickerSettings();
     tab.clicker.done = 0;
-    tab.clicker.max = Math.max(0, maxClicks); // 0 = unlimited
+    tab.clicker.max = Math.max(0, maxClicks); // per-tab, 0 = unlimited
+    if (!this._anyRunning()) this._sessionClicks = 0; // first clicker of a session
     return this._runClicker(id, true);
   }
 
-  /** Resume after a popup pause: keep the running count, re-baseline the frame. */
+  /** Resume after a popup pause: keep the running counts, re-baseline the frame. */
   resumeClicker(id) {
     const tab = this.tabs.get(id);
-    if (!tab || !tab.clicker.target) return null;
+    if (!tab || !tab.clicker.targets.length) return null;
     return this._runClicker(id, true);
+  }
+
+  _anyRunning() {
+    for (const t of this.tabs.values()) if (t.clicker && t.clicker.running) return true;
+    return false;
   }
 
   async _runClicker(id, freshBaseline) {
     const tab = this.tabs.get(id);
-    if (!tab || !tab.clicker.target) return null;
+    if (!tab || !tab.clicker.targets.length) return null;
     this._haltClicker(tab);
-    const { intervalMs } = store.getClickerSettings();
-    const interval = Math.max(100, intervalMs);
     tab.clicker.running = true;
     tab.clicker.paused = false;
-    tab.clicker.lastSample = Date.now();
+    tab.clicker.lastSample = 0;
     if (freshBaseline) tab.clicker.baseLuma = await this._sampleLuma(tab);
+    this._updatePowerBlocker(); // keep the display awake while clicking
+
+    const scheduleNext = () => {
+      const { intervalMinMs, intervalMaxMs } = store.getClickerSettings();
+      const lo = Math.max(100, Math.min(intervalMinMs, intervalMaxMs));
+      const hi = Math.max(lo, Math.max(intervalMinMs, intervalMaxMs));
+      const delay = lo + Math.floor(Math.random() * (hi - lo + 1));
+      tab.clicker.timer = setTimeout(tick, delay);
+    };
+
+    const recordClick = () => {
+      tab.clicker.done++;
+      this._sessionClicks = (this._sessionClicks || 0) + 1;
+      this.send('clicker:tick', {
+        id, done: tab.clicker.done, max: tab.clicker.max,
+        sessionDone: this._sessionClicks, running: true, paused: false
+      });
+      this._sendHud();
+    };
+
+    // Returns true if a limit was hit (and clicking was stopped).
+    const reachedLimit = () => {
+      const { sessionMaxClicks } = store.getClickerSettings();
+      if (tab.clicker.max > 0 && tab.clicker.done >= tab.clicker.max) { this.stopClicker(id); return true; }
+      if (sessionMaxClicks > 0 && (this._sessionClicks || 0) >= sessionMaxClicks) { this.stopAllClickers(); return true; }
+      return false;
+    };
 
     const tick = async () => {
       const t = this.tabs.get(id);
       if (!t || !t.clicker.running) return;
-      // Popup/overlay guard: a modal dims the game behind it, dropping the
-      // brightness at the click target. Only sample the ACTIVE tab (capturing a
-      // hidden view would force an expensive offscreen paint) and throttle it,
-      // so this stays cheap even at a fast click interval.
-      const now = Date.now();
-      if (t.id === this.activeId && now - (t.clicker.lastSample || 0) >= DETECT_MIN_MS) {
-        t.clicker.lastSample = now;
-        const luma = await this._sampleLuma(t);
-        if (!t.clicker.running) return; // may have been stopped during the await
-        if (luma != null && t.clicker.baseLuma != null && luma < t.clicker.baseLuma * POPUP_DIM_RATIO) {
-          this._pauseClicker(id);
-          return;
+      const isActive = t.id === this.activeId;
+      try {
+        // Screen inspection (image match + dim guard) is only reliable on the
+        // active/visible tab; a hidden view would force an expensive offscreen
+        // paint. Background tabs just click their spin target on interval.
+        if (isActive) {
+          // 1) A recorded popup button on screen? (bonus / start-another / continue)
+          const advances = t.clicker.targets.filter((x) => x.role === 'advance');
+          for (const adv of advances) {
+            const sim = await this._matchRef(t, adv);
+            if (!t.clicker.running) return;
+            if (sim != null && sim >= MATCH_THRESH) {
+              await this._clickTarget(t, adv);
+              if (!t.clicker.running) return;
+              recordClick();
+              if (reachedLimit()) return;
+              scheduleNext();
+              return;
+            }
+          }
+          // 2) Game dimmed by an UNKNOWN popup (no recorded button matched) —
+          //    this is the deposit/insufficient-balance case: never click it, stop.
+          const luma = await this._sampleLuma(t);
+          if (!t.clicker.running) return;
+          if (luma != null && t.clicker.baseLuma != null && luma < t.clicker.baseLuma * POPUP_DIM_RATIO) {
+            this._pauseClicker(id);
+            return;
+          }
         }
+        // 3) Normal play: click the spin target.
+        const spin = t.clicker.targets.find((x) => x.role === 'spin');
+        if (spin) {
+          await this._clickTarget(t, spin);
+          if (!t.clicker.running) return;
+          recordClick();
+          if (reachedLimit()) return;
+        }
+      } catch (err) {
+        console.error('[clicker] tick error (tab ' + id + '):', err && err.message);
       }
-      await this._dispatchClick(t);
-      if (!t.clicker.running) return; // may have been stopped during the await
-      t.clicker.done++;
-      this.send('clicker:tick', { id, done: t.clicker.done, max: t.clicker.max, running: true, paused: false });
-      this._sendHud(); // push the new count only — no view re-stacking
-      if (t.clicker.max > 0 && t.clicker.done >= t.clicker.max) {
-        this.stopClicker(id);
-        return;
-      }
-      t.clicker.timer = setTimeout(tick, interval);
+      scheduleNext();
     };
-    // First click fires after one interval, giving the game a moment to settle.
-    tab.clicker.timer = setTimeout(tick, interval);
+
+    scheduleNext(); // first click after one random interval, letting the game settle
     this.send('tab:updated', this._summary(tab));
     this._refreshHud();
     return this._summary(tab);
@@ -807,10 +876,19 @@ class TabManager {
     const was = tab.clicker.running || tab.clicker.paused;
     this._haltClicker(tab);
     tab.clicker.paused = false;
-    if (was) this.send('clicker:tick', { id, done: tab.clicker.done, max: tab.clicker.max, running: false, paused: false });
+    this._updatePowerBlocker();
+    if (was) this.send('clicker:tick', { id, done: tab.clicker.done, max: tab.clicker.max, sessionDone: this._sessionClicks || 0, running: false, paused: false });
     this.send('tab:updated', this._summary(tab));
     this._refreshHud();
     return this._summary(tab);
+  }
+
+  /** Stop every tab's clicker (used when the session click total is reached). */
+  stopAllClickers() {
+    for (const id of Array.from(this.tabs.keys())) {
+      const t = this.tabs.get(id);
+      if (t && (t.clicker.running || t.clicker.paused)) this.stopClicker(id);
+    }
   }
 
   _pauseClicker(id) {
@@ -819,8 +897,9 @@ class TabManager {
     if (tab.clicker.timer) { clearTimeout(tab.clicker.timer); tab.clicker.timer = null; }
     tab.clicker.running = false;
     tab.clicker.paused = true;
-    console.log('[clicker] paused (popup/overlay detected) on tab', id);
-    this.send('clicker:tick', { id, done: tab.clicker.done, max: tab.clicker.max, running: false, paused: true });
+    this._updatePowerBlocker();
+    console.log('[clicker] paused (unknown popup) on tab', id);
+    this.send('clicker:tick', { id, done: tab.clicker.done, max: tab.clicker.max, sessionDone: this._sessionClicks || 0, running: false, paused: true });
     this.send('tab:updated', this._summary(tab));
     this._refreshHud();
   }
@@ -834,44 +913,92 @@ class TabManager {
     if (tab && tab.clicker) tab.clicker.running = false;
   }
 
-  async _dispatchClick(tab) {
+  /** Hold the display awake while any tab is clicking; release when none are. */
+  _updatePowerBlocker() {
+    const any = this._anyRunning();
+    if (any && this._powerBlockerId == null) {
+      try { this._powerBlockerId = powerSaveBlocker.start('prevent-display-sleep'); } catch (_e) {}
+    } else if (!any && this._powerBlockerId != null) {
+      try { powerSaveBlocker.stop(this._powerBlockerId); } catch (_e) {}
+      this._powerBlockerId = null;
+    }
+  }
+
+  /** Click a random point inside a target's area via CDP (reaches OOPIFs). */
+  async _clickTarget(tab, target) {
     const wc = tab.view && tab.view.webContents;
-    const r = tab.clicker && tab.clicker.target;
-    if (!wc || wc.isDestroyed() || !r) return;
-    // A fresh random point inside the selected area each time — less robotic,
-    // and tolerant of the button shifting a little between spins.
-    const x = r.x + Math.floor(Math.random() * Math.max(1, r.width));
-    const y = r.y + Math.floor(Math.random() * Math.max(1, r.height));
-    // Dispatch via CDP: it hit-tests through the browser input router and so
-    // reaches buttons inside cross-origin iframes (casino games are almost
-    // always an OOPIF), which webContents.sendInputEvent does NOT. Fall back to
-    // OS-level synthetic input if the debugger isn't available.
+    if (!wc || wc.isDestroyed() || !target) return;
+    const x = target.x + Math.floor(Math.random() * Math.max(1, target.width));
+    const y = target.y + Math.floor(Math.random() * Math.max(1, target.height));
     const dbg = wc.debugger;
     try {
       if (!dbg.isAttached()) dbg.attach('1.3');
       await dbg.sendCommand('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, pointerType: 'mouse' });
       await dbg.sendCommand('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', buttons: 1, clickCount: 1, pointerType: 'mouse' });
       await dbg.sendCommand('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', buttons: 0, clickCount: 1, pointerType: 'mouse' });
-      return;
     } catch (err) {
       try {
         wc.sendInputEvent({ type: 'mouseMove', x, y });
         wc.sendInputEvent({ type: 'mouseDown', x, y, button: 'left', clickCount: 1 });
         wc.sendInputEvent({ type: 'mouseUp', x, y, button: 'left', clickCount: 1 });
-      } catch (e2) {
-        console.error('[clicker] dispatch failed:', e2.message);
-      }
+      } catch (_e2) { /* give up this cycle */ }
     }
   }
 
+  // ---- image sampling (popup detection + button matching) -----------------
+
+  /** Grayscale (0–255) pixels of an image resized to w×h. */
+  _grayOf(img, w, h) {
+    const small = img.resize({ width: w, height: h, quality: 'good' });
+    const buf = small.getBitmap(); // BGRA
+    const out = new Array(w * h);
+    let j = 0;
+    for (let i = 0; i + 3 < buf.length && j < out.length; i += 4) {
+      out[j++] = (0.299 * buf[i + 2] + 0.587 * buf[i + 1] + 0.114 * buf[i]) | 0;
+    }
+    return out;
+  }
+
+  /** Snapshot a target's button as a small grayscale template for matching. */
+  async _captureRef(tab, rect) {
+    const wc = tab.view && tab.view.webContents;
+    if (!wc || wc.isDestroyed()) return null;
+    try {
+      const img = await wc.capturePage({ x: rect.x, y: rect.y, width: rect.width, height: rect.height });
+      if (img.isEmpty()) return null;
+      const size = img.getSize();
+      const scale = Math.min(1, 32 / Math.max(size.width, size.height));
+      const w = Math.max(4, Math.round(size.width * scale));
+      const h = Math.max(4, Math.round(size.height * scale));
+      return { w, h, gray: this._grayOf(img, w, h) };
+    } catch (_e) { return null; }
+  }
+
+  /** Similarity (0..1) of a target's current pixels vs its recorded snapshot. */
+  async _matchRef(tab, target) {
+    const wc = tab.view && tab.view.webContents;
+    if (!wc || wc.isDestroyed() || !target.ref) return null;
+    try {
+      const img = await wc.capturePage({ x: target.x, y: target.y, width: target.width, height: target.height });
+      if (img.isEmpty()) return null;
+      const g = this._grayOf(img, target.ref.w, target.ref.h);
+      const ref = target.ref.gray;
+      if (g.length !== ref.length || !ref.length) return null;
+      let sum = 0;
+      for (let i = 0; i < ref.length; i++) sum += Math.abs(g[i] - ref[i]);
+      return 1 - (sum / ref.length) / 255;
+    } catch (_e) { return null; }
+  }
+
   /**
-   * Average luminance (0–255) of the region AROUND the click target, or null if
-   * unavailable. Sampling the target area (not the whole frame) means a bright
-   * centred modal card can't offset the dark backdrop that dims the button.
+   * Average luminance (0–255) around the SPIN target, or null if unavailable.
+   * Sampling the target area (not the whole frame) means a bright centred modal
+   * card can't offset the dark backdrop that dims the button.
    */
   async _sampleLuma(tab) {
     const wc = tab.view && tab.view.webContents;
-    const r = tab.clicker && tab.clicker.target;
+    const r = (tab.clicker && tab.clicker.targets.find((t) => t.role === 'spin')) ||
+              (tab.clicker && tab.clicker.targets[0]);
     if (!wc || wc.isDestroyed() || !r) return null;
     try {
       const M = 36; // margin around the target so we sample the button + surround
@@ -950,6 +1077,7 @@ class TabManager {
         paused: Boolean(c.paused),
         done: c.done,
         max: c.max,
+        sessionDone: this._sessionClicks || 0,
         label: (tab.location && tab.location.label) || 'Tab'
       });
     } catch (_e) {}

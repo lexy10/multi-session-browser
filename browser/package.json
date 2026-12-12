@@ -12,7 +12,8 @@
     "dist:mac": "electron-builder --mac dmg --x64 --arm64 --publish never",
     "dist:win": "electron-builder --win nsis --x64 --arm64 --publish never",
     "dist:windir": "electron-builder --win --dir --publish never",
-    "test:proxy": "node scripts/test-decodo.js"
+    "test:proxy": "node scripts/test-decodo.js",
+    "seed:local": "electron scripts/seed-local-config.js"
   },
   "dependencies": {
     "proxy-chain": "^2.5.9",

@@ -102,13 +102,12 @@
       <div class="clicker-step">
         <div class="clicker-step-num">1</div>
         <div class="clicker-step-body">
-          <div class="clicker-step-title">Choose the area to click</div>
-          <div class="clicker-step-desc">Hit <b>Select area</b>, then drag a box around the button in the game. Each click lands on a random spot inside the box.</div>
+          <div class="clicker-step-title">Spin button</div>
+          <div class="clicker-step-desc">Drag a box around the main button to click each cycle (e.g. Spin). Clicks land on a random spot inside it.</div>
           <div class="clicker-target-row">
-            <span class="clicker-target-val" id="clicker-target">No area selected</span>
+            <span class="clicker-target-val" id="clicker-spin">Not set</span>
             <span class="clicker-target-btns">
-              <button id="clicker-pick" class="ghost-btn" type="button">Select area…</button>
-              <button id="clicker-clear" class="mini-btn" type="button">Clear</button>
+              <button id="clicker-pick-spin" class="ghost-btn" type="button">Select spin…</button>
             </span>
           </div>
         </div>
@@ -117,22 +116,46 @@
       <div class="clicker-step">
         <div class="clicker-step-num">2</div>
         <div class="clicker-step-body">
-          <div class="clicker-step-title">Set the pace</div>
+          <div class="clicker-step-title">Popup buttons to auto-advance <span class="muted">(optional)</span></div>
+          <div class="clicker-step-desc">Add each “continue” button — bonus, “start another roll”, etc. I only click one when it’s actually on screen. <b>Never add Deposit / Add funds.</b></div>
+          <div class="clicker-target-row">
+            <span class="clicker-target-val" id="clicker-advances">None added</span>
+            <span class="clicker-target-btns">
+              <button id="clicker-pick-advance" class="ghost-btn" type="button">Add popup…</button>
+              <button id="clicker-clear" class="mini-btn" type="button">Clear all</button>
+            </span>
+          </div>
+        </div>
+      </div>
+
+      <div class="clicker-step">
+        <div class="clicker-step-num">3</div>
+        <div class="clicker-step-body">
+          <div class="clicker-step-title">Pace &amp; limits</div>
           <div class="settings-grid">
             <div class="field">
-              <label for="clicker-interval">Click every (seconds)</label>
-              <input id="clicker-interval" type="number" min="0.1" step="0.1" value="3" />
+              <label for="clicker-min">Click every — min (sec)</label>
+              <input id="clicker-min" type="number" min="0.1" step="0.1" value="3" />
             </div>
             <div class="field">
-              <label for="clicker-count">Stop after (clicks)</label>
+              <label for="clicker-max">Click every — max (sec)</label>
+              <input id="clicker-max" type="number" min="0.1" step="0.1" value="5" />
+            </div>
+            <div class="field">
+              <label for="clicker-count">Stop this tab after</label>
               <input id="clicker-count" type="number" min="0" step="1" value="0" />
-              <span class="muted" style="font-size:11px;margin-top:2px;">0 = keep going until you press Stop</span>
+              <span class="muted" style="font-size:11px;margin-top:2px;">0 = no limit</span>
+            </div>
+            <div class="field">
+              <label for="clicker-session">Stop whole session after</label>
+              <input id="clicker-session" type="number" min="0" step="1" value="0" />
+              <span class="muted" style="font-size:11px;margin-top:2px;">0 = no limit (all tabs)</span>
             </div>
           </div>
         </div>
       </div>
 
-      <p class="clicker-note">🛟 If a popup or overlay appears over the game, the clicker <b>pauses automatically</b> so it won’t click something you didn’t mean to. Once running, a small panel (top-right) shows progress with a Stop button.</p>
+      <p class="clicker-note">🛟 If the game dims for a popup you didn’t add, the clicker <b>stops</b> instead of clicking it — so it never touches Deposit / Add funds. Once running, a panel (top-right) shows progress with a Stop button.</p>
 
       <p class="muted warn" id="clicker-error"></p>
       <div class="modal-actions">

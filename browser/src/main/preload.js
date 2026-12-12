@@ -52,11 +52,11 @@ contextBridge.exposeInMainWorld('api', {
   clicker: {
     getSettings: () => ipcRenderer.invoke('clicker:getSettings'),
     saveSettings: (patch) => ipcRenderer.invoke('clicker:saveSettings', patch),
-    pick: (id) => ipcRenderer.invoke('clicker:pick', { id }),
+    pick: (id, role) => ipcRenderer.invoke('clicker:pick', { id, role }),
     start: (id) => ipcRenderer.invoke('clicker:start', { id }),
     resume: (id) => ipcRenderer.invoke('clicker:resume', { id }),
     stop: (id) => ipcRenderer.invoke('clicker:stop', { id }),
-    clearTarget: (id) => ipcRenderer.invoke('clicker:clearTarget', { id })
+    clearTargets: (id) => ipcRenderer.invoke('clicker:clearTargets', { id })
   },
 
   // ---- native menus ----

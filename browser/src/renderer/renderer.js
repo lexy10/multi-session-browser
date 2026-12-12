@@ -538,8 +538,10 @@ async function openClicker() {
   $('#clicker-error').textContent = '';
   try {
     const s = await window.api.clicker.getSettings();
-    $('#clicker-interval').value = s.intervalMs / 1000;
+    $('#clicker-min').value = s.intervalMinMs / 1000;
+    $('#clicker-max').value = s.intervalMaxMs / 1000;
     $('#clicker-count').value = s.maxClicks;
+    $('#clicker-session').value = s.sessionMaxClicks;
   } catch (_e) {}
   refreshClickerUI(t);
   openModal('#clicker-modal');
@@ -548,50 +550,58 @@ async function openClicker() {
 function closeClicker() { closeModal('#clicker-modal'); }
 
 function clickerOf(t) {
-  return (t && t.clicker) || { hasTarget: false, running: false, done: 0, max: 0, target: null };
+  return (t && t.clicker) || { hasTarget: false, hasSpin: false, advanceCount: 0, running: false, paused: false, done: 0, max: 0, sessionDone: 0 };
 }
 
 function refreshClickerUI(t) {
   if (!t) t = activeTab();
   const c = clickerOf(t);
-  $('#clicker-target').textContent = c.hasTarget
-    ? `Area ${c.target.width}×${c.target.height} selected`
-    : 'No area selected';
+  $('#clicker-spin').textContent = c.hasSpin ? 'Spin button set ✓' : 'Not set';
+  $('#clicker-advances').textContent = c.advanceCount
+    ? `${c.advanceCount} popup button${c.advanceCount === 1 ? '' : 's'} added`
+    : 'None added';
   $('#clicker-clear').disabled = !c.hasTarget;
   const toggle = $('#clicker-toggle');
   toggle.classList.toggle('danger', c.running);
   if (c.running) { toggle.textContent = 'Stop'; toggle.disabled = false; }
   else if (c.paused) { toggle.textContent = 'Resume'; toggle.disabled = false; }
-  else { toggle.textContent = 'Start clicking'; toggle.disabled = !c.hasTarget; }
+  else { toggle.textContent = 'Start clicking'; toggle.disabled = !c.hasSpin; }
 }
 
 async function saveClickerFromInputs() {
-  const intervalSec = parseFloat($('#clicker-interval').value);
+  const minSec = parseFloat($('#clicker-min').value);
+  const maxSec = parseFloat($('#clicker-max').value);
   const count = parseInt($('#clicker-count').value, 10);
+  const session = parseInt($('#clicker-session').value, 10);
   const patch = {
-    intervalMs: Math.round((Number.isFinite(intervalSec) ? intervalSec : 3) * 1000),
-    maxClicks: Number.isFinite(count) ? count : 0
+    intervalMinMs: Math.round((Number.isFinite(minSec) ? minSec : 3) * 1000),
+    intervalMaxMs: Math.round((Number.isFinite(maxSec) ? maxSec : 5) * 1000),
+    maxClicks: Number.isFinite(count) ? count : 0,
+    sessionMaxClicks: Number.isFinite(session) ? session : 0
   };
   try {
     const s = await window.api.clicker.saveSettings(patch);
-    $('#clicker-interval').value = s.intervalMs / 1000;
+    $('#clicker-min').value = s.intervalMinMs / 1000;
+    $('#clicker-max').value = s.intervalMaxMs / 1000;
     $('#clicker-count').value = s.maxClicks;
+    $('#clicker-session').value = s.sessionMaxClicks;
     return s;
   } catch (_e) { return null; }
 }
 
-async function pickClickerTarget() {
+async function pickClickerTarget(role) {
   const t = activeTab();
   if (!t) return;
+  await saveClickerFromInputs();   // keep the pace/limit fields the user typed
   clickerPickPending = true;
-  closeClicker();              // reveal the page so the picker overlay sits on top
-  await window.api.clicker.pick(t.id);
+  closeClicker();                  // reveal the page so the picker overlay sits on top
+  await window.api.clicker.pick(t.id, role);
 }
 
-async function clearClickerTarget() {
+async function clearClickerTargets() {
   const t = activeTab();
   if (!t) return;
-  await window.api.clicker.clearTarget(t.id);
+  await window.api.clicker.clearTargets(t.id);
   refreshClickerUI();
 }
 
@@ -606,7 +616,7 @@ async function toggleClicker() {
     await window.api.clicker.resume(t.id);
     closeClicker();                             // HUD takes over
   } else {
-    if (!c.hasTarget) { $('#clicker-error').textContent = 'Select an area first.'; return; }
+    if (!c.hasSpin) { $('#clicker-error').textContent = 'Select the spin button first.'; return; }
     await saveClickerFromInputs();
     await window.api.clicker.start(t.id);
     closeClicker();                             // modal goes away; HUD shows progress
@@ -708,8 +718,9 @@ function wire() {
   // auto-clicker
   $('#clicker-btn').addEventListener('click', openClicker);
   $('#clicker-close').addEventListener('click', closeClicker);
-  $('#clicker-pick').addEventListener('click', pickClickerTarget);
-  $('#clicker-clear').addEventListener('click', clearClickerTarget);
+  $('#clicker-pick-spin').addEventListener('click', () => pickClickerTarget('spin'));
+  $('#clicker-pick-advance').addEventListener('click', () => pickClickerTarget('advance'));
+  $('#clicker-clear').addEventListener('click', clearClickerTargets);
   $('#clicker-toggle').addEventListener('click', toggleClicker);
 
   // login / lock
@@ -745,9 +756,9 @@ function wire() {
     await refreshAuth();
     applyRole();
   });
-  window.api.on('clicker:tick', ({ id, done, max, running, paused }) => {
+  window.api.on('clicker:tick', ({ id, done, max, sessionDone, running, paused }) => {
     const t = findTab(id);
-    if (t) { t.clicker = Object.assign(clickerOf(t), { done, max, running, paused }); }
+    if (t) { t.clicker = Object.assign(clickerOf(t), { done, max, sessionDone, running, paused }); }
     if (id === state.activeId) {
       if (!$('#clicker-modal').classList.contains('hidden')) refreshClickerUI(t);
       renderClickerButton();

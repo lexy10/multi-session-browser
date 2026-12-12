@@ -62,20 +62,29 @@ function saveSettings(patch) {
 // ---- Auto-clicker settings ------------------------------------------------
 // Global defaults for the per-tab auto-clicker. maxClicks 0 = unlimited.
 
-const DEFAULT_CLICKER = { intervalMs: 3000, maxClicks: 0 };
+const DEFAULT_CLICKER = { intervalMinMs: 3000, intervalMaxMs: 5000, maxClicks: 0, sessionMaxClicks: 0 };
 
 function getClickerSettings() {
   const c = readJson('clicker.json', {});
-  const intervalMs = Number.isFinite(c.intervalMs) ? c.intervalMs : DEFAULT_CLICKER.intervalMs;
+  // Migrate a legacy fixed intervalMs into the new min/max range.
+  const legacy = Number.isFinite(c.intervalMs) ? c.intervalMs : null;
+  const intervalMinMs = Number.isFinite(c.intervalMinMs) ? c.intervalMinMs : (legacy != null ? legacy : DEFAULT_CLICKER.intervalMinMs);
+  const intervalMaxMs = Number.isFinite(c.intervalMaxMs) ? c.intervalMaxMs : (legacy != null ? legacy : DEFAULT_CLICKER.intervalMaxMs);
   const maxClicks = Number.isFinite(c.maxClicks) ? c.maxClicks : DEFAULT_CLICKER.maxClicks;
-  return { intervalMs, maxClicks };
+  const sessionMaxClicks = Number.isFinite(c.sessionMaxClicks) ? c.sessionMaxClicks : DEFAULT_CLICKER.sessionMaxClicks;
+  return { intervalMinMs, intervalMaxMs, maxClicks, sessionMaxClicks };
 }
 
 function saveClickerSettings(patch) {
   const next = { ...getClickerSettings(), ...(patch || {}) };
-  // Floor the interval at 100ms so a typo cannot peg the CPU; clamp count >= 0.
-  next.intervalMs = Math.max(100, Math.round(Number(next.intervalMs) || DEFAULT_CLICKER.intervalMs));
+  // Floor each bound at 100ms so a typo cannot peg the CPU; keep min <= max.
+  let lo = Math.max(100, Math.round(Number(next.intervalMinMs) || DEFAULT_CLICKER.intervalMinMs));
+  let hi = Math.max(100, Math.round(Number(next.intervalMaxMs) || DEFAULT_CLICKER.intervalMaxMs));
+  if (hi < lo) { const t = lo; lo = hi; hi = t; }
+  next.intervalMinMs = lo;
+  next.intervalMaxMs = hi;
   next.maxClicks = Math.max(0, Math.round(Number(next.maxClicks) || 0));
+  next.sessionMaxClicks = Math.max(0, Math.round(Number(next.sessionMaxClicks) || 0));
   writeJson('clicker.json', next);
   return next;
 }
