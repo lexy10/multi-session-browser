@@ -789,7 +789,10 @@ class TabManager {
     tab.clicker.running = true;
     tab.clicker.paused = false;
     tab.clicker.lastSample = 0;
-    if (freshBaseline) tab.clicker.baseLuma = await this._sampleLuma(tab);
+    // Baseline is established lazily from the first VISIBLE frame in tick() — at
+    // this point the setup modal may still have the tab view hidden, so capturing
+    // now would give a black/empty baseline and defeat the dim guard.
+    if (freshBaseline) tab.clicker.baseLuma = null;
     this._updatePowerBlocker(); // keep the display awake while clicking
 
     const scheduleNext = () => {
@@ -845,9 +848,13 @@ class TabManager {
           //    this is the deposit/insufficient-balance case: never click it, stop.
           const luma = await this._sampleLuma(t);
           if (!t.clicker.running) return;
-          if (luma != null && t.clicker.baseLuma != null && luma < t.clicker.baseLuma * POPUP_DIM_RATIO) {
-            this._pauseClicker(id);
-            return;
+          if (luma != null) {
+            if (t.clicker.baseLuma == null) {
+              t.clicker.baseLuma = luma; // first visible frame = the normal baseline
+            } else if (luma < t.clicker.baseLuma * POPUP_DIM_RATIO) {
+              this._pauseClicker(id);
+              return;
+            }
           }
         }
         // 3) Normal play: click the spin target.
