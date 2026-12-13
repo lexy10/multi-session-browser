@@ -52,8 +52,20 @@ const POPUP_DIM_RATIO = 0.8;
 const DETECT_MIN_MS = 1500;
 
 // How similar a target area must look to its recorded button snapshot (0..1) to
-// count as "that button is on screen right now" and be auto-clicked.
+// count as "that button is on screen right now". MATCH_THRESH is used for the
+// spin button's idle/working state; ADVANCE_THRESH is stricter because a wrong
+// advance click could land on a Deposit / Add-funds button — when unsure we want
+// to PAUSE (safe), not click.
 const MATCH_THRESH = 0.9;
+const ADVANCE_THRESH = 0.92;
+
+// Spin pacing: after clicking spin we wait for the game to return to its idle
+// spinner (the spin button matches its recorded snapshot again) before counting
+// the random pause and spinning again — rather than clicking on a blind timer.
+const CLICK_POLL_MS = 400;      // how often to re-check the game state while resolving
+const SPIN_START_MS = 2500;     // max wait for the spin to visibly start (button leaves idle)
+const SPIN_RESOLVE_MS = 45000;  // max wait for a spin to finish before giving up (no hang)
+const BG_RESOLVE_MS = 3500;     // background tabs can't inspect: assume a spin takes ~this long
 
 // Floating status HUD shown over the active tab while it is clicking.
 const CLICKER_HUD_PRELOAD = path.join(__dirname, 'clickerHudPreload.js');
@@ -788,20 +800,18 @@ class TabManager {
     this._haltClicker(tab);
     tab.clicker.running = true;
     tab.clicker.paused = false;
-    tab.clicker.lastSample = 0;
-    // Baseline is established lazily from the first VISIBLE frame in tick() — at
-    // this point the setup modal may still have the tab view hidden, so capturing
-    // now would give a black/empty baseline and defeat the dim guard.
+    // Baseline is established lazily from the first VISIBLE idle frame (below) —
+    // capturing now could catch a hidden view and defeat the dim guard.
     if (freshBaseline) tab.clicker.baseLuma = null;
     this._updatePowerBlocker(); // keep the display awake while clicking
 
-    const scheduleNext = () => {
+    const randDelay = () => {
       const { intervalMinMs, intervalMaxMs } = store.getClickerSettings();
       const lo = Math.max(100, Math.min(intervalMinMs, intervalMaxMs));
       const hi = Math.max(lo, Math.max(intervalMinMs, intervalMaxMs));
-      const delay = lo + Math.floor(Math.random() * (hi - lo + 1));
-      tab.clicker.timer = setTimeout(tick, delay);
+      return lo + Math.floor(Math.random() * (hi - lo + 1));
     };
+    const scheduleNext = (ms) => { tab.clicker.timer = setTimeout(cycle, ms); };
 
     const recordClick = () => {
       tab.clicker.done++;
@@ -812,66 +822,131 @@ class TabManager {
       });
       this._sendHud();
     };
-
-    // Returns true if a limit was hit (and clicking was stopped).
     const reachedLimit = () => {
       const { sessionMaxClicks } = store.getClickerSettings();
       if (tab.clicker.max > 0 && tab.clicker.done >= tab.clicker.max) { this.stopClicker(id); return true; }
       if (sessionMaxClicks > 0 && (this._sessionClicks || 0) >= sessionMaxClicks) { this.stopAllClickers(); return true; }
       return false;
     };
+    const firstAdvanceOnScreen = async (t) => {
+      for (const adv of t.clicker.targets.filter((x) => x.role === 'advance')) {
+        const sim = await this._matchRef(t, adv);
+        if (!t.clicker.running) return null;
+        if (sim != null && sim >= ADVANCE_THRESH) return adv;
+      }
+      return null;
+    };
 
-    const tick = async () => {
+    /**
+     * After a spin is clicked, wait until the game returns to its idle spinner
+     * (the spin button matches its recorded snapshot again), auto-advancing any
+     * recorded popup along the way and hard-stopping on an unknown dimming popup.
+     * Returns 'ready' | 'paused' | 'stopped'.
+     */
+    const waitForResolve = async () => {
+      const spin = tab.clicker.targets.find((x) => x.role === 'spin');
+      const start = Date.now();
+      let leftIdle = false; // has the spin visibly started (button left its idle look)?
+      while (Date.now() - start < SPIN_RESOLVE_MS) {
+        await this._sleep(CLICK_POLL_MS);
+        const t = this.tabs.get(id);
+        if (!t || !t.clicker.running) return 'stopped';
+
+        // 1) A recorded popup (bonus / start-another / continue) on screen → advance it.
+        const adv = await firstAdvanceOnScreen(t);
+        if (!t.clicker.running) return 'stopped';
+        if (adv) {
+          await this._clickTarget(t, adv);
+          if (!t.clicker.running) return 'stopped';
+          recordClick();
+          if (reachedLimit()) return 'stopped';
+          leftIdle = true; // a popup means we're not resting at the spinner
+          continue;
+        }
+
+        // 2) Game dimmed by an UNKNOWN popup → deposit/insufficient/session: stop.
+        const luma = await this._sampleLuma(t);
+        if (!t.clicker.running) return 'stopped';
+        if (luma != null && t.clicker.baseLuma != null && luma < t.clicker.baseLuma * POPUP_DIM_RATIO) {
+          this._pauseClicker(id);
+          return 'paused';
+        }
+
+        // 3) Spin button state: wait for it to leave idle (spin started) and then
+        //    return to idle (spin resolved → ready for the next one).
+        if (spin && spin.ref) {
+          const sim = await this._matchRef(t, spin);
+          if (!t.clicker.running) return 'stopped';
+          if (sim != null) {
+            if (!leftIdle) { if (sim < MATCH_THRESH) leftIdle = true; }
+            else if (sim >= MATCH_THRESH) return 'ready';
+          }
+          // If it never visibly started, the click may have had no effect — proceed.
+          if (!leftIdle && Date.now() - start >= SPIN_START_MS) return 'ready';
+        } else if (Date.now() - start >= BG_RESOLVE_MS) {
+          return 'ready';
+        }
+      }
+      return 'ready'; // timed out waiting — proceed rather than hang
+    };
+
+    const cycle = async () => {
       const t = this.tabs.get(id);
       if (!t || !t.clicker.running) return;
       const isActive = t.id === this.activeId;
       try {
-        // Screen inspection (image match + dim guard) is only reliable on the
-        // active/visible tab; a hidden view would force an expensive offscreen
-        // paint. Background tabs just click their spin target on interval.
+        // On the active tab, make sure we're actually at a clean idle spinner
+        // before spinning: establish the brightness baseline, advance a known
+        // popup if one is sitting there, and hard-stop on an unknown dim popup.
         if (isActive) {
-          // 1) A recorded popup button on screen? (bonus / start-another / continue)
-          const advances = t.clicker.targets.filter((x) => x.role === 'advance');
-          for (const adv of advances) {
-            const sim = await this._matchRef(t, adv);
-            if (!t.clicker.running) return;
-            if (sim != null && sim >= MATCH_THRESH) {
-              await this._clickTarget(t, adv);
-              if (!t.clicker.running) return;
-              recordClick();
-              if (reachedLimit()) return;
-              scheduleNext();
-              return;
-            }
-          }
-          // 2) Game dimmed by an UNKNOWN popup (no recorded button matched) —
-          //    this is the deposit/insufficient-balance case: never click it, stop.
           const luma = await this._sampleLuma(t);
           if (!t.clicker.running) return;
           if (luma != null) {
-            if (t.clicker.baseLuma == null) {
-              t.clicker.baseLuma = luma; // first visible frame = the normal baseline
-            } else if (luma < t.clicker.baseLuma * POPUP_DIM_RATIO) {
+            // Track the BRIGHTEST frame as the undimmed baseline. Using the first
+            // frame was fragile: resuming while a popup is up would bake the dim
+            // value in and silently disable the deposit/insufficient-balance stop
+            // for the rest of the run. Max self-corrects once a clean frame shows.
+            if (t.clicker.baseLuma == null || luma > t.clicker.baseLuma) t.clicker.baseLuma = luma;
+            if (luma < t.clicker.baseLuma * POPUP_DIM_RATIO) {
+              const adv = await firstAdvanceOnScreen(t);
+              if (!t.clicker.running) return;
+              if (adv) {
+                await this._clickTarget(t, adv);
+                if (!t.clicker.running) return;
+                recordClick();
+                if (reachedLimit()) return;
+                scheduleNext(CLICK_POLL_MS); // re-check promptly after advancing
+                return;
+              }
               this._pauseClicker(id);
               return;
             }
           }
         }
-        // 3) Normal play: click the spin target.
+
+        // Click spin, then wait for the game to fully resolve before pacing on.
         const spin = t.clicker.targets.find((x) => x.role === 'spin');
         if (spin) {
           await this._clickTarget(t, spin);
           if (!t.clicker.running) return;
           recordClick();
           if (reachedLimit()) return;
+          if (isActive) {
+            const res = await waitForResolve();
+            if (res !== 'ready') return; // paused or stopped — do not schedule another spin
+          } else {
+            await this._sleep(BG_RESOLVE_MS); // background: approximate the spin duration
+            if (!t.clicker.running) return;
+          }
         }
       } catch (err) {
-        console.error('[clicker] tick error (tab ' + id + '):', err && err.message);
+        console.error('[clicker] cycle error (tab ' + id + '):', err && err.message);
       }
-      scheduleNext();
+      // Human-like pause AFTER the spin has resolved, then go again.
+      scheduleNext(randDelay());
     };
 
-    scheduleNext(); // first click after one random interval, letting the game settle
+    scheduleNext(randDelay()); // first spin after an initial pause, letting the game settle
     this.send('tab:updated', this._summary(tab));
     this._refreshHud();
     return this._summary(tab);
@@ -920,6 +995,8 @@ class TabManager {
     if (tab && tab.clicker) tab.clicker.running = false;
   }
 
+  _sleep(ms) { return new Promise((resolve) => setTimeout(resolve, ms)); }
+
   /** Hold the display awake while any tab is clicking; release when none are. */
   _updatePowerBlocker() {
     const any = this._anyRunning();
@@ -954,19 +1031,27 @@ class TabManager {
 
   // ---- image sampling (popup detection + button matching) -----------------
 
-  /** Grayscale (0–255) pixels of an image resized to w×h. */
-  _grayOf(img, w, h) {
+  /**
+   * Interleaved RGB (0–255) pixels of an image resized to w×h.
+   * We compare in COLOUR, not grayscale: a green "Continue" and a blue "Add
+   * funds / Deposit" button can share the same size, shape and position, so in
+   * grayscale they match — and the clicker would hit Deposit. Colour tells them
+   * apart (large diff on the B/G channels) and is the core deposit safeguard.
+   */
+  _rgbOf(img, w, h) {
     const small = img.resize({ width: w, height: h, quality: 'good' });
     const buf = small.getBitmap(); // BGRA
-    const out = new Array(w * h);
+    const out = new Array(w * h * 3);
     let j = 0;
-    for (let i = 0; i + 3 < buf.length && j < out.length; i += 4) {
-      out[j++] = (0.299 * buf[i + 2] + 0.587 * buf[i + 1] + 0.114 * buf[i]) | 0;
+    for (let i = 0; i + 3 < buf.length && j + 2 < out.length; i += 4) {
+      out[j++] = buf[i + 2]; // R
+      out[j++] = buf[i + 1]; // G
+      out[j++] = buf[i];     // B
     }
     return out;
   }
 
-  /** Snapshot a target's button as a small grayscale template for matching. */
+  /** Snapshot a target's button as a small colour template for matching. */
   async _captureRef(tab, rect) {
     const wc = tab.view && tab.view.webContents;
     if (!wc || wc.isDestroyed()) return null;
@@ -977,19 +1062,19 @@ class TabManager {
       const scale = Math.min(1, 32 / Math.max(size.width, size.height));
       const w = Math.max(4, Math.round(size.width * scale));
       const h = Math.max(4, Math.round(size.height * scale));
-      return { w, h, gray: this._grayOf(img, w, h) };
+      return { w, h, rgb: this._rgbOf(img, w, h) };
     } catch (_e) { return null; }
   }
 
   /** Similarity (0..1) of a target's current pixels vs its recorded snapshot. */
   async _matchRef(tab, target) {
     const wc = tab.view && tab.view.webContents;
-    if (!wc || wc.isDestroyed() || !target.ref) return null;
+    if (!wc || wc.isDestroyed() || !target.ref || !target.ref.rgb) return null;
     try {
       const img = await wc.capturePage({ x: target.x, y: target.y, width: target.width, height: target.height });
       if (img.isEmpty()) return null;
-      const g = this._grayOf(img, target.ref.w, target.ref.h);
-      const ref = target.ref.gray;
+      const g = this._rgbOf(img, target.ref.w, target.ref.h);
+      const ref = target.ref.rgb;
       if (g.length !== ref.length || !ref.length) return null;
       let sum = 0;
       for (let i = 0; i < ref.length; i++) sum += Math.abs(g[i] - ref[i]);
