@@ -37,7 +37,7 @@ const CLICKER_OVERLAY_HTML = `<!doctype html><html><head><meta charset="utf-8"><
   #sel{position:fixed;display:none;border:2px solid #38bdf8;background:rgba(56,189,248,0.18);
     box-shadow:0 0 0 9999px rgba(10,12,20,0.04);pointer-events:none;z-index:1;border-radius:3px;}
 </style></head><body>
-  <div id="banner">&#127919; Drag to select the area to auto-click &nbsp;&middot;&nbsp; <b>Esc</b> to cancel</div>
+  <div id="banner">&#127919; Drag a box, or click two opposite corners &nbsp;&middot;&nbsp; <b>Esc</b> to cancel</div>
   <div id="sel"></div>
 </body></html>`;
 
