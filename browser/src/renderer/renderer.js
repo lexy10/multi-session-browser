@@ -566,6 +566,19 @@ function refreshClickerUI(t) {
   if (c.running) { toggle.textContent = 'Stop'; toggle.disabled = false; }
   else if (c.paused) { toggle.textContent = 'Resume'; toggle.disabled = false; }
   else { toggle.textContent = 'Start clicking'; toggle.disabled = !c.hasSpin; }
+  // Completed-spin totals: visible live and kept after the run stops.
+  const last = $('#clicker-lastrun');
+  if (last) {
+    const done = c.done || 0;
+    const session = c.sessionDone || 0;
+    if (done > 0 || session > 0) {
+      const verb = c.running ? 'So far' : 'Last run';
+      last.textContent = `${verb}: ${done} spin${done === 1 ? '' : 's'} this tab · ${session} this session`;
+      last.hidden = false;
+    } else {
+      last.hidden = true;
+    }
+  }
 }
 
 async function saveClickerFromInputs() {
@@ -635,8 +648,12 @@ function renderClickerButton() {
       ? 'Paused'
       : (c.running
           ? (c.max > 0 ? `Clicking ${c.done}/${c.max}` : `Clicking ${c.done}`)
-          : 'Auto-click');
+          : (c.done > 0 ? `Done ${c.done}` : 'Auto-click'));
   }
+  // Keep the completed-run totals on hover even after it stops.
+  btn.title = c.done > 0
+    ? `Last run: ${c.done} spin${c.done === 1 ? '' : 's'} this tab · ${c.sessionDone || c.done} this session`
+    : '';
 }
 
 function wire() {
