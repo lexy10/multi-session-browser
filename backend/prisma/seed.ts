@@ -5,13 +5,15 @@ const prisma = new PrismaClient();
 
 /**
  * Idempotent first-run seed (the container runs it on every start):
- *  1. If there are no accounts at all: create the first tenant, its settings row
+ *  1. If there are no tenant accounts yet: create the first tenant, its settings row
  *     and its admin (SEED_ADMIN_USERNAME / SEED_ADMIN_PASSWORD).
  *  2. If no OWNER exists and SEED_OWNER_USERNAME / SEED_OWNER_PASSWORD are set:
  *     create the owner account (belongs to no tenant).
  */
 async function main() {
-  const count = await prisma.user.count();
+  // Count tenant accounts only: the default-owner migration may already have
+  // created the OWNER before this runs on a brand-new install.
+  const count = await prisma.user.count({ where: { role: { not: Role.OWNER } } });
   if (count === 0) {
     const username = process.env.SEED_ADMIN_USERNAME || 'admin';
     const password = process.env.SEED_ADMIN_PASSWORD || 'admin1234';
