@@ -8,8 +8,23 @@ datasource db {
 }
 
 enum Role {
-  ADMIN
+  OWNER // platform owner: creates/manages tenants; belongs to no tenant
+  ADMIN // tenant admin: manages its tenant's users + Decodo settings
   USER
+}
+
+/// A tenant is one admin's world: its own Decodo settings and its own users.
+/// Admins and users of a tenant all receive that tenant's settings.
+model Tenant {
+  id        String   @id @default(uuid())
+  name      String   @unique
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  users     User[]
+  settings  AppSetting?
+
+  @@map("tenants")
 }
 
 model User {
@@ -19,11 +34,16 @@ model User {
   role         Role     @default(USER)
   active       Boolean  @default(true)
   locked       Boolean  @default(false) // admin can remotely lock this user's app
+  /// Tenant this account belongs to. null only for the OWNER.
+  /// Restrict: a tenant can't be deleted while it still has accounts.
+  tenantId     String?
+  tenant       Tenant?  @relation(fields: [tenantId], references: [id], onDelete: Restrict)
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
 
   history      History[]
 
+  @@index([tenantId])
   @@map("users")
 }
 
@@ -52,16 +72,21 @@ model AuditLog {
   targetId   String?
   detail     String   @default("") // short human-readable summary
   ip         String   @default("")
+  /// Tenant the event belongs to; null = owner/system-level. Scopes the log view.
+  tenantId   String?
   createdAt  DateTime @default(now())
 
   @@index([createdAt])
   @@index([action])
+  @@index([tenantId, createdAt])
   @@map("audit_logs")
 }
 
-/// Single-row application settings (Decodo config + global controls).
+/// Per-tenant settings (Decodo config + the tenant's lock-all switch).
+/// One row per tenant, keyed by the tenant id.
 model AppSetting {
-  id              Int      @id @default(1)
+  tenantId        String   @id
+  tenant          Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   // Decodo proxy config — password stored AES-encrypted (see CryptoService).
   decodoUsername  String   @default("")
   decodoPasswordEnc String @default("")

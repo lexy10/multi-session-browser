@@ -10,6 +10,7 @@ import { RealtimeModule } from './realtime/realtime.module';
 import { ControlModule } from './control/control.module';
 import { HistoryModule } from './history/history.module';
 import { AuditModule } from './audit/audit.module';
+import { TenantsModule } from './tenants/tenants.module';
 
 @Module({
   imports: [
@@ -26,6 +27,7 @@ import { AuditModule } from './audit/audit.module';
     RealtimeModule,
     ControlModule,
     HistoryModule,
+    TenantsModule,
   ],
 })
 export class AppModule {}

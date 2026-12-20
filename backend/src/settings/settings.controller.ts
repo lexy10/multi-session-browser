@@ -1,70 +1,58 @@
-import { Body, Controller, Get, Put, UseGuards } from '@nestjs/common';
+import { Body, Controller, ForbiddenException, Get, Put, UseGuards } from '@nestjs/common';
 import { Role } from '@prisma/client';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { RolesGuard } from '../common/roles.guard';
 import { Roles } from '../common/roles.decorator';
 import { CurrentUser, AuthUser } from '../common/current-user.decorator';
 import { ClientIp } from '../common/client-ip.decorator';
-import { SettingsService } from './settings.service';
+import { SettingsService, summarizeSettings } from './settings.service';
 import { UpdateSettingsDto } from './dto/update-settings.dto';
-import { ControlGateway } from '../realtime/control.gateway';
 import { AuditService } from '../audit/audit.service';
 
 @Controller('settings')
 @UseGuards(JwtAuthGuard)
 export class SettingsController {
-  constructor(
-    private settings: SettingsService,
-    private control: ControlGateway,
-    private audit: AuditService,
-  ) {}
+  constructor(private settings: SettingsService, private audit: AuditService) {}
 
-  /** Any authenticated client (the browser) fetches the config it needs to run. */
+  /**
+   * Any authenticated client (the browser) fetches the config it needs to run:
+   * its own tenant's settings. The owner has no tenant, so gets no proxy.
+   */
   @Get('effective')
-  effective() {
-    return this.settings.getForClient();
+  effective(@CurrentUser() actor: AuthUser) {
+    return this.settings.getForClient(actor.tenantId);
   }
 
-  /** Admin-only display of current settings (no raw password). */
+  /** Tenant admin: their own tenant's settings (no raw password). */
   @Get()
   @UseGuards(RolesGuard)
   @Roles(Role.ADMIN)
-  get() {
-    return this.settings.getForAdmin();
+  get(@CurrentUser() actor: AuthUser) {
+    return this.settings.getForAdmin(this.tenantOf(actor));
   }
 
+  /** Tenant admin: update their own tenant's settings; pushed to that tenant only. */
   @Put()
   @UseGuards(RolesGuard)
   @Roles(Role.ADMIN)
   async update(@Body() dto: UpdateSettingsDto, @CurrentUser() actor: AuthUser, @ClientIp() ip: string) {
-    const view = await this.settings.update(dto);
-    // Push the new config to all live clients, and apply a global lock toggle.
-    const clientConfig = await this.settings.getForClient();
-    this.control.settingsUpdated(clientConfig);
-    if (dto.globalLock === true) this.control.lockAll();
-    if (dto.globalLock === false) this.control.unlockAll();
+    const tenantId = this.tenantOf(actor);
+    const view = await this.settings.update(tenantId, dto);
     await this.audit.record({
       action: 'SETTINGS_UPDATE',
       actorId: actor.id,
       actorName: actor.username,
       targetType: 'SETTINGS',
+      targetId: tenantId,
       detail: summarizeSettings(dto),
+      tenantId,
       ip,
     });
     return view;
   }
-}
 
-/** Human-readable summary of a settings change for the audit trail (secret masked). */
-function summarizeSettings(dto: UpdateSettingsDto): string {
-  const parts: string[] = [];
-  if (dto.decodoUsername !== undefined) parts.push(`username="${dto.decodoUsername}"`);
-  if (dto.decodoPassword) parts.push('password changed');
-  if (dto.endpoint !== undefined) parts.push(`endpoint=${dto.endpoint}`);
-  if (dto.sessionDuration !== undefined) parts.push(`session=${dto.sessionDuration}m`);
-  if (dto.dataSaver !== undefined) parts.push(`dataSaver=${dto.dataSaver}`);
-  if (dto.autoCountry !== undefined) parts.push(`country=${dto.autoCountry || 'default'}`);
-  if (dto.autoCity !== undefined) parts.push(`city=${dto.autoCity || 'default'}`);
-  if (dto.globalLock !== undefined) parts.push(dto.globalLock ? 'global lock ON' : 'global lock OFF');
-  return parts.length ? parts.join(', ') : 'no changes';
+  private tenantOf(actor: AuthUser): string {
+    if (!actor.tenantId) throw new ForbiddenException('This account is not part of a tenant');
+    return actor.tenantId;
+  }
 }

@@ -1,5 +1,5 @@
-import { IsBoolean, IsEnum, IsOptional, IsString, MinLength } from 'class-validator';
-import { Role } from '@prisma/client';
+import { IsBoolean, IsIn, IsOptional, IsString, MinLength } from 'class-validator';
+import { TENANT_ROLES, TenantRole } from './create-user.dto';
 
 export class UpdateUserDto {
   @IsOptional()
@@ -8,8 +8,8 @@ export class UpdateUserDto {
   password?: string;
 
   @IsOptional()
-  @IsEnum(Role)
-  role?: Role;
+  @IsIn(TENANT_ROLES)
+  role?: TenantRole;
 
   @IsOptional()
   @IsBoolean()

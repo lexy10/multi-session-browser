@@ -3,7 +3,9 @@ import { createParamDecorator, ExecutionContext } from '@nestjs/common';
 export interface AuthUser {
   id: string;
   username: string;
-  role: 'ADMIN' | 'USER';
+  role: 'OWNER' | 'ADMIN' | 'USER';
+  /** Tenant the account belongs to; null only for the OWNER. Loaded fresh from the DB per request. */
+  tenantId: string | null;
 }
 
 export const CurrentUser = createParamDecorator(

@@ -39,17 +39,26 @@ export class ControlGateway implements OnGatewayConnection, OnGatewayDisconnect 
       const user = await this.prisma.user.findUnique({ where: { id: payload.sub } });
       if (!user || !user.active) throw new Error('inactive');
 
-      (client.data as any).user = { id: user.id, username: user.username, role: user.role };
+      (client.data as any).user = { id: user.id, username: user.username, role: user.role, tenantId: user.tenantId };
+      // Rooms are per user and per tenant only — there is deliberately no
+      // server-wide room, so nothing (settings with Decodo credentials, a lock-all)
+      // can ever be broadcast across tenants.
       client.join(`user:${user.id}`);
-      client.join(`role:${user.role}`);
-      client.join('all');
-      this.logger.log(`connected: ${user.username} (${user.role})`);
+      if (user.tenantId) {
+        client.join(this.tenantRoom(user.tenantId));
+        client.join(this.tenantRoom(user.tenantId, user.role));
+      }
+      this.logger.log(`connected: ${user.username} (${user.role}${user.tenantId ? ' · tenant ' + user.tenantId : ''})`);
 
-      // Tell the client its current lock state right away. Admins are never
-      // caught by a global lock (so an admin can't lock themselves out).
-      const settings = await this.prisma.appSetting.findUnique({ where: { id: 1 } });
-      if (user.role === 'USER' && (user.locked || settings?.globalLock)) {
-        client.emit('lock', { reason: user.locked ? 'account' : 'global' });
+      // Tell the client its current lock state right away. Only USER accounts can
+      // be locked (admins and the owner can't lock themselves out).
+      if (user.role === 'USER') {
+        const settings = user.tenantId
+          ? await this.prisma.appSetting.findUnique({ where: { tenantId: user.tenantId } })
+          : null;
+        if (user.locked || settings?.globalLock) {
+          client.emit('lock', { reason: user.locked ? 'account' : 'global' });
+        }
       }
     } catch (e) {
       client.emit('unauthorized', { message: 'Invalid or missing token' });
@@ -72,22 +81,28 @@ export class ControlGateway implements OnGatewayConnection, OnGatewayDisconnect 
     this.server.to(`user:${userId}`).emit('unlock', {});
   }
 
-  // Global lock targets USER-role clients only — admins keep control.
-  lockAll(reason = 'global') {
-    this.server.to('role:USER').emit('lock', { reason });
+  // Lock-all targets one tenant's USER-role clients only — its admins keep control.
+  lockAll(tenantId: string, reason = 'global') {
+    this.server.to(this.tenantRoom(tenantId, 'USER')).emit('lock', { reason });
   }
 
-  unlockAll() {
-    this.server.to('role:USER').emit('unlock', {});
+  unlockAll(tenantId: string) {
+    this.server.to(this.tenantRoom(tenantId, 'USER')).emit('unlock', {});
   }
 
   forceLogout(userId: string) {
     this.server.to(`user:${userId}`).emit('logout', {});
   }
 
-  /** Notify clients that central settings changed so they re-fetch/apply them. */
-  settingsUpdated(config: any, userId?: string) {
-    const target = userId ? this.server.to(`user:${userId}`) : this.server.to('all');
-    target.emit('settings:updated', config);
+  /**
+   * Push a tenant's (decrypted) client config to that tenant's live clients only,
+   * so they re-apply it. Never broadcast server-wide: it carries Decodo credentials.
+   */
+  settingsUpdated(config: any, tenantId: string) {
+    this.server.to(this.tenantRoom(tenantId)).emit('settings:updated', config);
+  }
+
+  private tenantRoom(tenantId: string, role?: string) {
+    return role ? `tenant:${tenantId}:${role}` : `tenant:${tenantId}`;
   }
 }
