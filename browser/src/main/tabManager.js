@@ -520,8 +520,12 @@ class TabManager {
       tab.view.webContents.loadURL(url).catch((err) => console.error('[tab] deferred load failed:', err.message));
     }
 
-    tab.view.setVisible(true);
-    this._applyBounds(tab);
+    // A renderer screen (admin console, modal, lock) may already be up — e.g. the
+    // owner's console opens before restored tabs arrive. Don't paint over it.
+    if (!this.overlayOn) {
+      tab.view.setVisible(true);
+      this._applyBounds(tab);
+    }
     this.send('tab:activated', { id });
     this._refreshHud(); // HUD follows the active tab
     this._persist();
@@ -648,6 +652,8 @@ class TabManager {
 
   /** Hide the active view so renderer-drawn modals are visible on top. */
   setOverlayMode(on) {
+    // Remember it even with no tab yet, so a tab activated later stays hidden.
+    this.overlayOn = Boolean(on);
     const tab = this.tabs.get(this.activeId);
     if (!tab) return;
     if (on) {

@@ -197,6 +197,23 @@
     </div>
   </div>
 
+  <!-- Change-own-password modal (any signed-in account) -->
+  <div id="mypwd-modal" class="modal hidden">
+    <div class="modal-card">
+      <h2>Change your password</h2>
+      <p class="muted modal-note" id="mypwd-who"></p>
+      <div class="field"><label for="mypwd-current">Current password</label><input id="mypwd-current" type="password" autocomplete="current-password" /></div>
+      <div class="field"><label for="mypwd-new">New password</label><input id="mypwd-new" type="password" autocomplete="new-password" placeholder="at least 8 characters" /></div>
+      <div class="field"><label for="mypwd-confirm">Confirm new password</label><input id="mypwd-confirm" type="password" autocomplete="new-password" /></div>
+      <p class="muted warn" id="mypwd-error"></p>
+      <p class="muted mypwd-ok hidden" id="mypwd-ok">Password changed.</p>
+      <div class="modal-actions">
+        <button id="mypwd-cancel" class="ghost-btn">Cancel</button>
+        <button id="mypwd-save" class="primary-btn">Change password</button>
+      </div>
+    </div>
+  </div>
+
   <!-- New-tenant modal (owner) -->
   <div id="newtenant-modal" class="modal hidden">
     <div class="modal-card">
@@ -250,6 +267,7 @@
         <button class="seg" id="seg-settings" data-section="settings">Aviary</button>
         <button class="seg" id="seg-audit" data-section="audit">Audit log</button>
       </div>
+      <button id="admin-mypwd" class="ghost-btn topbar-ghost" type="button">Change password</button>
       <button id="admin-back" class="pill-btn">← Back to browsing</button>
     </div>
 

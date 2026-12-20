@@ -52,6 +52,9 @@ async function login(username, password) {
   return r.user; // { id, username, role, locked, tenantId, tenantName }
 }
 function me() { return req('/auth/me'); }
+function changePassword(currentPassword, newPassword) {
+  return req('/auth/change-password', { method: 'POST', body: { currentPassword, newPassword } });
+}
 function getEffectiveSettings() { return req('/settings/effective'); }
 
 // ---- admin: users ----
@@ -126,7 +129,7 @@ function logoutUser(id) { return req('/control/logout/' + id, { method: 'POST' }
 
 module.exports = {
   setToken, getToken, clear, baseUrl,
-  login, me, getEffectiveSettings,
+  login, me, changePassword, getEffectiveSettings,
   listUsers, createUser, updateUser, deleteUser,
   getSettings, updateSettings,
   lockUser, unlockUser, lockAll, unlockAll, logoutUser,

@@ -230,6 +230,7 @@ function applyRole() {
   $('#seg-settings').classList.toggle('hidden', owner);
   $('#seg-audit').classList.toggle('hidden', state.standalone);
   $('#atenant').classList.toggle('hidden', !owner);
+  $('#admin-mypwd').classList.toggle('hidden', Boolean(state.standalone));
   $('#admin-role-tag').textContent = owner ? 'owner' : 'admin';
   const tn = state.user && state.user.tenantName;
   const chip = $('#admin-tenant-chip');
@@ -504,6 +505,46 @@ async function savePwd() {
   else $('#pwd-error').textContent = r.error || 'Could not update password';
 }
 
+// -- change OWN password (any signed-in account) --
+let myPwdFromConsole = false;
+function openMyPwd() {
+  if (state.standalone || !state.user) return;
+  // Opened over the console the overlay is already on; from browsing we must
+  // hide the tab view ourselves — and only then turn it back off on close.
+  myPwdFromConsole = !$('#admin-screen').classList.contains('hidden');
+  for (const id of ['#mypwd-current', '#mypwd-new', '#mypwd-confirm']) $(id).value = '';
+  $('#mypwd-error').textContent = '';
+  $('#mypwd-ok').classList.add('hidden');
+  $('#mypwd-save').disabled = false;
+  $('#mypwd-who').textContent = `Signed in as ${state.user.username}.`;
+  $('#mypwd-modal').classList.remove('hidden');
+  if (!myPwdFromConsole) window.api.setOverlay(true);
+  setTimeout(() => $('#mypwd-current').focus(), 60);
+}
+function closeMyPwd() {
+  $('#mypwd-modal').classList.add('hidden');
+  if (!myPwdFromConsole) window.api.setOverlay(false);
+}
+async function saveMyPwd() {
+  const cur = $('#mypwd-current').value;
+  const pw = $('#mypwd-new').value;
+  const cf = $('#mypwd-confirm').value;
+  $('#mypwd-error').textContent = '';
+  if (!cur) { $('#mypwd-error').textContent = 'Enter your current password.'; return; }
+  if (pw.length < 8) { $('#mypwd-error').textContent = 'New password must be at least 8 characters.'; return; }
+  if (pw !== cf) { $('#mypwd-error').textContent = "New passwords don't match."; return; }
+  $('#mypwd-save').disabled = true;
+  const r = await window.api.changePassword(cur, pw);
+  if (!r.ok) {
+    $('#mypwd-save').disabled = false;
+    $('#mypwd-error').textContent = r.error || 'Could not change your password.';
+    return;
+  }
+  for (const id of ['#mypwd-current', '#mypwd-new', '#mypwd-confirm']) $(id).value = '';
+  $('#mypwd-ok').classList.remove('hidden');
+  setTimeout(closeMyPwd, 900);
+}
+
 // -- proxy settings --
 // Shared status pill for Save + Test proxy. state: 'checking' | 'ok' | 'err' | '' (hidden).
 function setSetStatus(state, text) {
@@ -685,11 +726,13 @@ const AUDIT_LABELS = {
   USER_CREATE: 'User created', USER_UPDATE: 'User updated', USER_DELETE: 'User deleted',
   SETTINGS_UPDATE: 'Aviary updated', LOCK: 'Lock', UNLOCK: 'Unlock',
   LOCK_ALL: 'Lock all', UNLOCK_ALL: 'Unlock all', FORCE_LOGOUT: 'Force logout',
-  TENANT_CREATE: 'Tenant created', ADMIN_CREATE_CLI: 'Account created (CLI)', PASSWORD_RESET_CLI: 'Password reset (CLI)'
+  TENANT_CREATE: 'Tenant created', ADMIN_CREATE_CLI: 'Account created (CLI)', PASSWORD_RESET_CLI: 'Password reset (CLI)',
+  PASSWORD_CHANGE: 'Password changed', PASSWORD_CHANGE_FAILED: 'Password change refused',
+  OWNER_CREATE_MIGRATION: 'Owner created (default)'
 };
 function auditTone(action) {
   if (action === 'LOGIN_SUCCESS' || action === 'TENANT_CREATE') return 'ok';
-  if (action === 'LOGIN_FAILURE' || action === 'USER_DELETE') return 'err';
+  if (action === 'LOGIN_FAILURE' || action === 'USER_DELETE' || action === 'PASSWORD_CHANGE_FAILED') return 'err';
   if (action === 'LOCK' || action === 'LOCK_ALL' || action === 'FORCE_LOGOUT') return 'warn';
   return 'neutral';
 }
@@ -955,6 +998,10 @@ function wire() {
   $('#tadmin-create').addEventListener('click', createTenantAdminFromForm);
   $('#ta-password').addEventListener('keydown', (e) => { if (e.key === 'Enter') createTenantAdminFromForm(); });
   $('#aviary-back').addEventListener('click', () => showSection('tenants'));
+  $('#admin-mypwd').addEventListener('click', openMyPwd);
+  $('#mypwd-cancel').addEventListener('click', closeMyPwd);
+  $('#mypwd-save').addEventListener('click', saveMyPwd);
+  $('#mypwd-confirm').addEventListener('keydown', (e) => { if (e.key === 'Enter') saveMyPwd(); });
   $('#atenant').addEventListener('change', (e) => { auditState.tenantId = e.target.value; auditState.page = 1; loadAudit(); });
   $('#set-test').addEventListener('click', testProxy);
   $('#admin-save').addEventListener('click', saveAdminSettings);
@@ -1009,6 +1056,7 @@ function wire() {
     else if (action === 'settings') openAdmin('settings');
     else if (action === 'users') openAdmin('users');
     else if (action === 'tenants') openAdmin('tenants');
+    else if (action === 'changePassword') openMyPwd();
     else if (action === 'history') openHistory();
     else if (action === 'toggleTheme') toggleTheme();
     else if (action === 'focusAddress') { const a = $('#address'); a.focus(); a.select(); }

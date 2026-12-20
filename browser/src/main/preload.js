@@ -7,6 +7,7 @@ contextBridge.exposeInMainWorld('api', {
   login: (username, password) => ipcRenderer.invoke('auth:login', { username, password }),
   logout: () => ipcRenderer.invoke('auth:logout'),
   authState: () => ipcRenderer.invoke('auth:state'),
+  changePassword: (currentPassword, newPassword) => ipcRenderer.invoke('auth:changePassword', { currentPassword, newPassword }),
 
   // ---- app state ----
   getState: () => ipcRenderer.invoke('app:getState'),

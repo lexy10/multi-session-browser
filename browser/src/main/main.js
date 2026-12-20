@@ -160,6 +160,11 @@ ipcMain.handle('auth:login', async (_e, { username, password }) => {
 });
 
 ipcMain.handle('auth:logout', async () => { await doLogout(); return { ok: true }; });
+ipcMain.handle('auth:changePassword', async (_e, { currentPassword, newPassword }) => {
+  if (STANDALONE || !currentUser) return { ok: false, error: 'Not signed in' };
+  try { await backend.changePassword(currentPassword, newPassword); return { ok: true }; }
+  catch (err) { return { ok: false, error: err.message }; }
+});
 
 ipcMain.handle('auth:state', () => ({
   user: currentUser,
@@ -312,7 +317,8 @@ ipcMain.handle('menu:app', (_e, pos) => {
         dsItem('Aggressive — also block images & fonts', 'aggressive')
       ]
     },
-    { label: 'Toggle Light / Dark', click: () => sendMenuAction('toggleTheme') }
+    { label: 'Toggle Light / Dark', click: () => sendMenuAction('toggleTheme') },
+    ...(STANDALONE || !currentUser ? [] : [{ label: 'Change Password…', click: () => sendMenuAction('changePassword') }])
   ];
   if (hasConsole()) {
     const target = STANDALONE ? 'settings' : (isOwner() ? 'tenants' : 'users');
