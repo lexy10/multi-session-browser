@@ -1,16 +1,18 @@
-import { Body, Controller, Delete, Get, Param, Post, Query, UseGuards } from '@nestjs/common';
+import { Body, Controller, Delete, Get, NotFoundException, Param, Post, Query, UseGuards } from '@nestjs/common';
 import { Role } from '@prisma/client';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { RolesGuard } from '../common/roles.guard';
 import { Roles } from '../common/roles.decorator';
 import { CurrentUser, AuthUser } from '../common/current-user.decorator';
+import { requireTenant } from '../common/tenant';
+import { PrismaService } from '../prisma/prisma.service';
 import { HistoryService } from './history.service';
 import { RecordHistoryDto } from './dto/record.dto';
 
 @Controller('history')
 @UseGuards(JwtAuthGuard)
 export class HistoryController {
-  constructor(private history: HistoryService) {}
+  constructor(private history: HistoryService, private prisma: PrismaService) {}
 
   // record a visit for the current user
   @Post()
@@ -38,11 +40,22 @@ export class HistoryController {
     return { ok: r.count > 0 };
   }
 
-  // admin: any user's full history (including soft-deleted)
+  // admin: full history (including soft-deleted) of a user in the admin's own tenant
   @Get('user/:userId')
   @UseGuards(RolesGuard)
   @Roles(Role.ADMIN)
-  forUser(@Param('userId') userId: string, @Query('page') page?: string, @Query('limit') limit?: string, @Query('q') q?: string) {
+  async forUser(
+    @CurrentUser() actor: AuthUser,
+    @Param('userId') userId: string,
+    @Query('page') page?: string,
+    @Query('limit') limit?: string,
+    @Query('q') q?: string,
+  ) {
+    const target = await this.prisma.user.findFirst({
+      where: { id: userId, tenantId: requireTenant(actor) },
+      select: { id: true },
+    });
+    if (!target) throw new NotFoundException('User not found');
     return this.history.listForUser(userId, { page: parseInt(page || '1', 10), limit: parseInt(limit || '50', 10), q: q || '' });
   }
 }

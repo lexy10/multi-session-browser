@@ -1,5 +1,8 @@
-import { IsBoolean, IsEnum, IsOptional, IsString, MinLength } from 'class-validator';
-import { Role } from '@prisma/client';
+import { IsBoolean, IsIn, IsOptional, IsString, MinLength } from 'class-validator';
+
+/** Roles a tenant admin may assign. OWNER is never assignable through the API. */
+export const TENANT_ROLES = ['ADMIN', 'USER'] as const;
+export type TenantRole = (typeof TENANT_ROLES)[number];
 
 export class CreateUserDto {
   @IsString()
@@ -11,8 +14,8 @@ export class CreateUserDto {
   password: string;
 
   @IsOptional()
-  @IsEnum(Role)
-  role?: Role;
+  @IsIn(TENANT_ROLES)
+  role?: TenantRole;
 
   @IsOptional()
   @IsBoolean()

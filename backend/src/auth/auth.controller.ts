@@ -23,14 +23,21 @@ export class AuthController {
         action: 'LOGIN_SUCCESS',
         actorId: result.user.id,
         actorName: result.user.username,
+        tenantId: result.user.tenantId,
         ip,
       });
       return result;
     } catch (e) {
+      // File the failure under the account's tenant (if the username exists) so
+      // that tenant's admin sees attempts against their own users.
+      const known = await this.prisma.user
+        .findUnique({ where: { username: dto.username }, select: { tenantId: true } })
+        .catch(() => null);
       await this.audit.record({
         action: 'LOGIN_FAILURE',
         actorName: dto.username,
         detail: 'Invalid credentials or inactive account',
+        tenantId: known?.tenantId ?? null,
         ip,
       });
       throw e;
@@ -40,12 +47,14 @@ export class AuthController {
   @UseGuards(JwtAuthGuard)
   @Get('me')
   async me(@CurrentUser() user: AuthUser) {
-    const fresh = await this.prisma.user.findUnique({ where: { id: user.id } });
+    const fresh = await this.prisma.user.findUnique({ where: { id: user.id }, include: { tenant: true } });
     return {
       id: user.id,
       username: user.username,
       role: user.role,
       locked: fresh?.locked ?? false,
+      tenantId: fresh?.tenantId ?? null,
+      tenantName: fresh?.tenant?.name ?? null,
     };
   }
 }
