@@ -49,7 +49,7 @@ async function req(path, { method = 'GET', body, auth = true } = {}) {
 async function login(username, password) {
   const r = await req('/auth/login', { method: 'POST', body: { username, password }, auth: false });
   token = r.accessToken;
-  return r.user; // { id, username, role, locked }
+  return r.user; // { id, username, role, locked, tenantId, tenantName }
 }
 function me() { return req('/auth/me'); }
 function getEffectiveSettings() { return req('/settings/effective'); }
@@ -102,8 +102,19 @@ function adminAudit(params = {}) {
   if (params.limit) qs.set('limit', params.limit);
   if (params.action) qs.set('action', params.action);
   if (params.q) qs.set('q', params.q);
+  if (params.tenantId) qs.set('tenantId', params.tenantId); // owner only; ignored for admins
   const s = qs.toString();
   return req('/audit' + (s ? `?${s}` : ''));
+}
+
+// ---- owner: tenants ----
+function listTenants() { return req('/tenants'); }
+function createTenant(dto) { return req('/tenants', { method: 'POST', body: dto }); }
+function getTenantSettings(id) { return req(`/tenants/${encodeURIComponent(id)}/settings`); }
+function updateTenantSettings(id, dto) { return req(`/tenants/${encodeURIComponent(id)}/settings`, { method: 'PUT', body: dto }); }
+function addTenantAdmin(id, dto) { return req(`/tenants/${encodeURIComponent(id)}/admins`, { method: 'POST', body: dto }); }
+function updateTenantAdmin(id, userId, dto) {
+  return req(`/tenants/${encodeURIComponent(id)}/admins/${encodeURIComponent(userId)}`, { method: 'PATCH', body: dto });
 }
 
 // ---- admin: control ----
@@ -120,5 +131,6 @@ module.exports = {
   getSettings, updateSettings,
   lockUser, unlockUser, lockAll, unlockAll, logoutUser,
   recordHistory, listMyHistory, deleteMyHistory, clearMyHistory, adminUserHistory,
-  adminAudit
+  adminAudit,
+  listTenants, createTenant, getTenantSettings, updateTenantSettings, addTenantAdmin, updateTenantAdmin
 };

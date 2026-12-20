@@ -5,7 +5,7 @@ const $ = (sel) => document.querySelector(sel);
 const state = {
   tabs: [],
   activeId: null,
-  user: null,        // { id, username, role }
+  user: null,        // { id, username, role, tenantId, tenantName }
   hasProxy: false,
   backendUrl: ''
 };
@@ -33,7 +33,11 @@ function el(tag, props = {}, children = []) {
   return node;
 }
 
-const isAdmin = () => state.user && state.user.role === 'ADMIN';
+// ADMIN = tenant admin (own users + own Aviary). OWNER = above all tenants (Tenants).
+const isAdmin = () => Boolean(state.user && state.user.role === 'ADMIN');
+const isOwner = () => Boolean(state.user && state.user.role === 'OWNER');
+const hasConsole = () => isAdmin() || isOwner();
+const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
 
 // ---------- tab rendering (unchanged behaviour) ----------
 function renderTabs() {
@@ -159,7 +163,10 @@ async function submitLogin(e) {
 function updateUserChip() {
   const chip = $('#user-chip');
   if (state.user) {
-    chip.textContent = `${state.user.username} · ${state.user.role.toLowerCase()}`;
+    const u = state.user;
+    // "alice · user · tenant acme"; skip the tenant when it's just named after the account.
+    const tenant = u.tenantName && u.tenantName !== u.username ? ` · tenant ${u.tenantName}` : '';
+    chip.textContent = `${u.username} · ${u.role.toLowerCase()}${u.role === 'OWNER' ? '' : tenant}`;
     chip.classList.remove('hidden');
   } else {
     chip.classList.add('hidden');
@@ -183,7 +190,9 @@ function hideAdminLock() { $('#lock-screen').classList.add('hidden'); }
 function updateNoCredsWarn() {
   const direct = $('#nt-direct').checked;
   $('#nt-nocreds-warn').textContent = (!direct && !state.hasProxy)
-    ? '⚠ No proxy configured by your admin yet — tick “Direct” to browse without a proxy.'
+    ? (isOwner()
+        ? '⚠ The owner account has no Aviary of its own — tick “Direct”, or sign in as a tenant account to browse through a proxy.'
+        : '⚠ No proxy configured by your admin yet — tick “Direct” to browse without a proxy.')
     : '';
 }
 function onDirectToggle() { updateNoCredsWarn(); }
@@ -203,24 +212,40 @@ async function createNewTab() {
 
 // ---------- admin console (full-page) ----------
 const adminState = { section: 'users', page: 1, q: '', pages: 1 };
-const auditState = { page: 1, q: '', action: '', pages: 1 };
+const auditState = { page: 1, q: '', action: '', tenantId: '', pages: 1 };
+// Which tenant the Aviary screen is editing. Tenant admins always edit their own
+// (tenantId stays null); the owner opens a specific tenant from the Tenants list.
+const aviaryCtx = { tenantId: null, tenantName: '' };
 let searchTimer = null;
 let searchTimerA = null;
+const SECTIONS = ['tenants', 'users', 'settings', 'audit'];
 
 function applyRole() {
-  $('#admin-btn').classList.toggle('hidden', !isAdmin());
+  const owner = isOwner();
+  $('#admin-btn').classList.toggle('hidden', !hasConsole());
+  // Owner: Tenants + Audit (a tenant's Aviary opens from its card). Tenant admin:
+  // Users + Aviary + Audit. Standalone: the Aviary only.
+  $('#seg-tenants').classList.toggle('hidden', !owner);
+  $('#seg-users').classList.toggle('hidden', owner || state.standalone);
+  $('#seg-settings').classList.toggle('hidden', owner);
+  $('#seg-audit').classList.toggle('hidden', state.standalone);
+  $('#atenant').classList.toggle('hidden', !owner);
+  $('#admin-role-tag').textContent = owner ? 'owner' : 'admin';
+  const tn = state.user && state.user.tenantName;
+  const chip = $('#admin-tenant-chip');
+  chip.textContent = tn ? `Tenant · ${tn}` : '';
+  chip.classList.toggle('hidden', owner || !tn || state.standalone);
   if (state.standalone) {
-    // Backend-only tabs have no data offline — leave just the Aviary (settings).
-    $('#seg-users').classList.add('hidden');
-    $('#seg-audit').classList.add('hidden');
     $('#admin-btn').title = 'Proxy settings';
     $('#admin-btn').textContent = 'Settings';
   }
 }
 
 function openAdmin(section = 'users') {
-  if (!isAdmin()) return;
+  if (!hasConsole()) return;
   if (state.standalone) section = 'settings'; // only the Aviary is available offline
+  else if (isOwner()) section = section === 'audit' ? 'audit' : 'tenants';
+  else if (section === 'tenants') section = 'users';
   $('#admin-screen').classList.remove('hidden');
   window.api.setOverlay(true);
   showSection(section);
@@ -231,20 +256,161 @@ function closeAdmin() {
 }
 function showSection(section) {
   adminState.section = section;
-  $('#seg-users').classList.toggle('active', section === 'users');
-  $('#seg-settings').classList.toggle('active', section === 'settings');
-  $('#seg-audit').classList.toggle('active', section === 'audit');
-  $('#admin-users').classList.toggle('hidden', section !== 'users');
-  $('#admin-settings').classList.toggle('hidden', section !== 'settings');
-  $('#admin-audit').classList.toggle('hidden', section !== 'audit');
-  if (section === 'users') loadUsers();
+  for (const s of SECTIONS) {
+    // While the owner edits a tenant's Aviary, keep "Tenants" highlighted.
+    const active = section === s || (s === 'tenants' && section === 'settings' && isOwner());
+    $('#seg-' + s).classList.toggle('active', active);
+    $('#admin-' + s).classList.toggle('hidden', section !== s);
+  }
+  if (section === 'tenants') loadTenants();
+  else if (section === 'users') loadUsers();
   else if (section === 'audit') loadAudit();
   else loadSettings();
+}
+
+// -- tenants (owner) --
+let tenantsCache = [];
+let tenantFilter = '';
+
+async function loadTenants() {
+  const r = await window.api.owner.listTenants();
+  if (!r.ok) { $('#admin-tenants-error').textContent = r.error || 'Could not load tenants'; return; }
+  $('#admin-tenants-error').textContent = '';
+  tenantsCache = r.data || [];
+  renderTenants();
+}
+
+function renderTenants() {
+  const all = tenantsCache;
+  $('#mt-tenants').textContent = String(all.length);
+  $('#mt-accounts').textContent = String(all.reduce((n, t) => n + (t.accountCount || 0), 0));
+  $('#mt-aviary').textContent = `${all.filter((t) => t.aviary && t.aviary.configured).length} / ${all.length}`;
+
+  const q = tenantFilter.toLowerCase();
+  const list = q
+    ? all.filter((t) => t.name.toLowerCase().includes(q) || (t.admins || []).some((a) => a.username.toLowerCase().includes(q)))
+    : all;
+  const box = $('#tenants-list');
+  box.innerHTML = '';
+  for (const t of list) box.appendChild(tenantCard(t));
+  if (all.length === 0) {
+    box.appendChild(el('div', { class: 'empty-state' }, [
+      el('div', { class: 'empty-title', text: 'Create your first tenant' }),
+      el('div', { class: 'muted', text: 'Each tenant gets its own Aviary and its own users.' })
+    ]));
+  } else if (list.length === 0) {
+    box.appendChild(el('div', { class: 'muted ut-empty', text: 'No tenants match your search.' }));
+  }
+}
+
+function tenantCard(t) {
+  const av = t.aviary || {};
+  const route = [av.autoCountry, av.autoCity].filter(Boolean).join(' · ') || 'Any location';
+  const created = t.createdAt ? new Date(t.createdAt).toLocaleDateString() : '';
+  const head = el('div', { class: 'tc-head' }, [
+    el('div', { class: 'tc-avatar', style: `background:${countryColor(t.name)}`, text: (t.name[0] || '?').toUpperCase() }),
+    el('div', { class: 'tc-titles' }, [
+      el('div', { class: 'tc-name', text: t.name }),
+      el('div', { class: 'tc-meta', text: `${plural(t.accountCount || 0, 'account')}${created ? ' · created ' + created : ''}` })
+    ]),
+    av.globalLock ? el('span', { class: 'pill pill-warn', text: 'Lock-all on' }) : null,
+    el('span', { class: 'pill ' + (av.configured ? 'pill-ok' : 'pill-err'), text: av.configured ? 'Aviary set up' : 'Aviary not set up' })
+  ]);
+  const facts = el('div', { class: 'tc-facts' }, [
+    tenantFact('Finch', av.username || '—'),
+    tenantFact('Heron', av.endpoint || '—'),
+    tenantFact('Route', route)
+  ]);
+  const admins = el('div', { class: 'tc-admins' }, [
+    el('div', { class: 'tc-label', text: 'Admins' }),
+    ...(t.admins || []).map((a) => el('div', { class: 'tc-admin' }, [
+      el('span', { class: 'tc-admin-name', text: a.username }),
+      el('span', { class: 'badge-status ' + (a.active ? 'st-active' : 'st-inactive'), text: a.active ? 'active' : 'disabled' }),
+      el('span', { class: 'spacer' }),
+      el('button', { class: 'mini-btn', text: 'Password', onclick: () => openPwd(a, { kind: 'tenantAdmin', tenantId: t.id }) }),
+      el('button', {
+        class: 'mini-btn', text: a.active ? 'Disable' : 'Enable',
+        onclick: () => setTenantAdminActive(t, a, !a.active)
+      })
+    ]))
+  ]);
+  const actions = el('div', { class: 'tc-actions' }, [
+    el('button', { class: 'primary-btn', text: av.configured ? 'Edit Aviary' : 'Set up Aviary', onclick: () => openTenantAviary(t) }),
+    el('button', { class: 'ghost-btn', text: '+ Add admin', onclick: () => openAddTenantAdmin(t) }),
+    el('button', { class: 'ghost-btn', text: 'Audit log', onclick: () => openTenantAudit(t) })
+  ]);
+  return el('div', { class: 'tenant-card' }, [head, facts, admins, actions]);
+}
+function tenantFact(k, v) {
+  return el('div', { class: 'tc-fact' }, [el('div', { class: 'tc-label', text: k }), el('div', { class: 'tc-value', text: v })]);
+}
+
+function openTenantAviary(t) {
+  aviaryCtx.tenantId = t.id;
+  aviaryCtx.tenantName = t.name;
+  showSection('settings');
+}
+function openTenantAudit(t) {
+  auditState.tenantId = t.id;
+  auditState.page = 1;
+  showSection('audit');
+}
+
+async function setTenantAdminActive(t, a, active) {
+  if (!active && !confirm(`Disable admin "${a.username}" of ${t.name}? They'll be signed out.`)) return;
+  const r = await window.api.owner.updateTenantAdmin(t.id, a.id, { active });
+  if (!r.ok) { $('#admin-tenants-error').textContent = r.error; return; }
+  await loadTenants();
+}
+
+function openNewTenant() {
+  $('#nt2-name').value = ''; $('#nt2-admin').value = ''; $('#nt2-password').value = '';
+  $('#nt2-open-aviary').checked = true;
+  $('#newtenant-error').textContent = '';
+  $('#newtenant-modal').classList.remove('hidden');
+  setTimeout(() => $('#nt2-name').focus(), 60);
+}
+function closeNewTenant() { $('#newtenant-modal').classList.add('hidden'); }
+async function createTenantFromForm() {
+  const name = $('#nt2-name').value.trim();
+  const adminUsername = $('#nt2-admin').value.trim();
+  const adminPassword = $('#nt2-password').value;
+  if (!name || !adminUsername || !adminPassword) { $('#newtenant-error').textContent = 'Fill in all three fields.'; return; }
+  if (adminPassword.length < 6) { $('#newtenant-error').textContent = 'Admin password must be at least 6 characters.'; return; }
+  const r = await window.api.owner.createTenant({ name, adminUsername, adminPassword });
+  if (!r.ok) { $('#newtenant-error').textContent = r.error; return; }
+  closeNewTenant();
+  if ($('#nt2-open-aviary').checked) openTenantAviary(r.data);
+  else await loadTenants();
+}
+
+let tadminTarget = null;
+function openAddTenantAdmin(t) {
+  tadminTarget = t;
+  $('#tadmin-title').textContent = `Add an admin to ${t.name}`;
+  $('#ta-username').value = ''; $('#ta-password').value = '';
+  $('#tadmin-error').textContent = '';
+  $('#tadmin-modal').classList.remove('hidden');
+  setTimeout(() => $('#ta-username').focus(), 60);
+}
+function closeAddTenantAdmin() { $('#tadmin-modal').classList.add('hidden'); }
+async function createTenantAdminFromForm() {
+  const username = $('#ta-username').value.trim();
+  const password = $('#ta-password').value;
+  if (!username || password.length < 6) { $('#tadmin-error').textContent = 'Enter a username and a password of at least 6 characters.'; return; }
+  const r = await window.api.owner.addTenantAdmin(tadminTarget.id, { username, password });
+  if (!r.ok) { $('#tadmin-error').textContent = r.error; return; }
+  closeAddTenantAdmin();
+  await loadTenants();
 }
 
 // -- users (paginated + searchable) --
 async function loadUsers() {
   const box = $('#users-table');
+  const tn = state.user && state.user.tenantName;
+  $('#users-scope').textContent = tn
+    ? `Accounts in tenant ${tn}. They all browse with this tenant's Aviary.`
+    : "Accounts in your tenant. They all browse with your tenant's Aviary.";
   const r = await window.api.admin.listUsers({ page: adminState.page, limit: 25, q: adminState.q });
   if (!r.ok) { $('#admin-users-error').textContent = r.error || 'Could not load users'; return; }
   $('#admin-users-error').textContent = '';
@@ -293,6 +459,8 @@ async function userAction(u, action) {
 function openAddUser() {
   $('#nu-username').value = ''; $('#nu-password').value = ''; $('#nu-role').value = 'USER';
   $('#adduser-error').textContent = '';
+  const tn = state.user && state.user.tenantName;
+  $('#adduser-scope').textContent = tn ? `They'll be added to tenant ${tn}.` : '';
   $('#adduser-modal').classList.remove('hidden');
   setTimeout(() => $('#nu-username').focus(), 60);
 }
@@ -311,9 +479,11 @@ async function createUserFromForm() {
 }
 
 // -- set password dialog (Electron has no window.prompt) --
-let pwdTargetId = null;
-function openPwd(u) {
-  pwdTargetId = u.id;
+// Whose password is being set: a user of this tenant (tenant admin), or a tenant
+// admin of some tenant (owner).
+let pwdTarget = null; // { id, kind: 'user' | 'tenantAdmin', tenantId? }
+function openPwd(u, ctx = { kind: 'user' }) {
+  pwdTarget = { id: u.id, kind: ctx.kind, tenantId: ctx.tenantId };
   $('#pwd-title').textContent = `Set password for ${u.username}`;
   $('#pwd-new').value = '';
   $('#pwd-confirm').value = '';
@@ -327,7 +497,9 @@ async function savePwd() {
   const cf = $('#pwd-confirm').value;
   if (pw.length < 6) { $('#pwd-error').textContent = 'Password must be at least 6 characters.'; return; }
   if (pw !== cf) { $('#pwd-error').textContent = 'Passwords do not match.'; return; }
-  const r = await window.api.admin.updateUser(pwdTargetId, { password: pw });
+  const r = pwdTarget.kind === 'tenantAdmin'
+    ? await window.api.owner.updateTenantAdmin(pwdTarget.tenantId, pwdTarget.id, { password: pw })
+    : await window.api.admin.updateUser(pwdTarget.id, { password: pw });
   if (r.ok) closePwd();
   else $('#pwd-error').textContent = r.error || 'Could not update password';
 }
@@ -346,10 +518,39 @@ function setSetStatus(state, text) {
   el.appendChild(document.createTextNode(text));
 }
 
+const editingOtherTenant = () => isOwner() && Boolean(aviaryCtx.tenantId);
+
+/** Header + status for the tenant whose Aviary is on screen. */
+function renderAviaryHead(s) {
+  const name = state.standalone
+    ? 'this device'
+    : (editingOtherTenant() ? aviaryCtx.tenantName : (s.tenantName || (state.user && state.user.tenantName) || ''));
+  $('#aviary-tenant').textContent = name;
+  $('#aviary-mark').textContent = (name[0] || 'A').toUpperCase();
+  $('#aviary-mark').style.background = countryColor(name);
+  $('#aviary-scope').textContent = state.standalone
+    ? 'Stored on this device only.'
+    : `Applies to every account in ${name}${typeof s.accountCount === 'number' ? ' (' + plural(s.accountCount, 'account') + ')' : ''}. Secrets are stored encrypted on the server.`;
+  const configured = Boolean(s.username && s.hasPassword);
+  const badge = $('#aviary-state');
+  badge.className = 'badge ' + (configured ? 'badge-ok' : 'badge-err');
+  badge.textContent = configured ? 'Set up' : 'Not set up';
+  // A device-local build has no clients to lock.
+  $('#set-globallock').closest('.toggle-row').classList.toggle('hidden', state.standalone);
+  document.querySelector('#admin-settings .toggle-sub').classList.toggle('hidden', state.standalone);
+}
+
 async function loadSettings() {
-  const r = await window.api.admin.getSettings();
+  // The owner has no Aviary of its own — it always edits a chosen tenant's.
+  if (isOwner() && !aviaryCtx.tenantId) { showSection('tenants'); return; }
+  $('#aviary-back').classList.toggle('hidden', !editingOtherTenant());
+  setSetStatus('');
+  const r = editingOtherTenant()
+    ? await window.api.owner.getTenantSettings(aviaryCtx.tenantId)
+    : await window.api.admin.getSettings();
   if (!r.ok) { setSetStatus('err', r.error || 'Could not load'); return; }
   const s = r.data;
+  renderAviaryHead(s);
   $('#set-username').value = s.username || '';
   $('#set-password').value = '';
   $('#set-password').placeholder = s.hasPassword ? '•••••• (unchanged)' : '';
@@ -374,11 +575,27 @@ async function saveAdminSettings() {
   const pw = $('#set-password').value;
   if (pw) dto.decodoPassword = pw;
   setSetStatus('checking', 'Saving…');
-  const r = await window.api.admin.updateSettings(dto);
-  if (r.ok) { state.hasProxy = true; setSetStatus('ok', 'Saved'); $('#set-password').value = ''; }
-  else setSetStatus('err', r.error || 'Save failed');
+  const other = editingOtherTenant();
+  const r = other
+    ? await window.api.owner.updateTenantSettings(aviaryCtx.tenantId, dto)
+    : await window.api.admin.updateSettings(dto);
+  if (r.ok) {
+    if (!other) state.hasProxy = true;
+    $('#set-password').value = '';
+    if (r.data && 'hasPassword' in r.data) {
+      renderAviaryHead(r.data);
+      $('#set-password').placeholder = r.data.hasPassword ? '•••••• (unchanged)' : '';
+    }
+    setSetStatus('ok', other ? `Saved — pushed to ${aviaryCtx.tenantName}` : 'Saved');
+  } else setSetStatus('err', r.error || 'Save failed');
 }
 async function testProxy() {
+  // Stored Ravens are never sent to this screen, and a test falls back only to
+  // this account's OWN tenant secret — so the owner must type it to test a tenant.
+  if (editingOtherTenant() && !$('#set-password').value) {
+    setSetStatus('err', `Type Raven to test ${aviaryCtx.tenantName}'s Aviary`);
+    return;
+  }
   setSetStatus('checking', 'Testing…');
   const res = await window.api.proxyTest({
     username: $('#set-username').value.trim(),
@@ -466,31 +683,50 @@ async function clearHist() {
 const AUDIT_LABELS = {
   LOGIN_SUCCESS: 'Login success', LOGIN_FAILURE: 'Login failure',
   USER_CREATE: 'User created', USER_UPDATE: 'User updated', USER_DELETE: 'User deleted',
-  SETTINGS_UPDATE: 'Settings updated', LOCK: 'Lock', UNLOCK: 'Unlock',
-  LOCK_ALL: 'Lock all', UNLOCK_ALL: 'Unlock all', FORCE_LOGOUT: 'Force logout'
+  SETTINGS_UPDATE: 'Aviary updated', LOCK: 'Lock', UNLOCK: 'Unlock',
+  LOCK_ALL: 'Lock all', UNLOCK_ALL: 'Unlock all', FORCE_LOGOUT: 'Force logout',
+  TENANT_CREATE: 'Tenant created', ADMIN_CREATE_CLI: 'Account created (CLI)', PASSWORD_RESET_CLI: 'Password reset (CLI)'
 };
 function auditTone(action) {
-  if (action === 'LOGIN_SUCCESS') return 'ok';
+  if (action === 'LOGIN_SUCCESS' || action === 'TENANT_CREATE') return 'ok';
   if (action === 'LOGIN_FAILURE' || action === 'USER_DELETE') return 'err';
   if (action === 'LOCK' || action === 'LOCK_ALL' || action === 'FORCE_LOGOUT') return 'warn';
   return 'neutral';
 }
+/** Owner: fill the tenant filter from the tenants list (kept in sync with the selection). */
+async function syncAuditTenantFilter() {
+  if (!isOwner()) return;
+  if (!tenantsCache.length) {
+    const r = await window.api.owner.listTenants();
+    if (r.ok) tenantsCache = r.data || [];
+  }
+  const sel = $('#atenant');
+  sel.innerHTML = '';
+  sel.appendChild(el('option', { value: '', text: 'All tenants' }));
+  for (const t of tenantsCache) sel.appendChild(el('option', { value: t.id, text: t.name }));
+  sel.value = auditState.tenantId || '';
+}
+
 async function loadAudit() {
   const box = $('#audit-list');
+  await syncAuditTenantFilter();
   const r = await window.api.admin.audit({
-    page: auditState.page, limit: 50, q: auditState.q, action: auditState.action
+    page: auditState.page, limit: 50, q: auditState.q, action: auditState.action,
+    tenantId: isOwner() ? auditState.tenantId : ''
   });
   box.innerHTML = '';
   if (!r.ok) { box.appendChild(el('div', { class: 'muted ut-empty', text: r.error || 'Could not load audit log' })); return; }
   const { items, total, page, pages } = r.data;
   auditState.pages = pages;
+  const showTenant = isOwner();
   for (const a of items) {
     const row = el('div', { class: 'u-item a-item', title: 'Click for full details', onclick: () => openAuditDetail(a) }, [
       el('span', { class: 'a-badge a-' + auditTone(a.action), text: AUDIT_LABELS[a.action] || a.action }),
       el('div', { class: 'a-main' }, [
-        el('div', { class: 'a-detail', text: a.detail || '—' }),
+        el('div', { class: 'a-detail', text: a.detail || (a.action === 'LOGIN_SUCCESS' ? 'Signed in' : '—') }),
         el('div', { class: 'a-sub', text: `${a.actorName || 'unknown'}${a.ip ? ' · ' + a.ip : ''}` })
       ]),
+      showTenant ? el('span', { class: 'pill pill-neutral', text: a.tenantName || 'owner' }) : null,
       el('span', { class: 'a-time', text: new Date(a.createdAt).toLocaleString() })
     ]);
     box.appendChild(row);
@@ -515,6 +751,7 @@ function openAuditDetail(a) {
   ]));
   const rows = [
     ['When', new Date(a.createdAt).toLocaleString()],
+    ['Tenant', a.tenantName || (isOwner() ? 'owner / system' : '')],
     ['Actor', a.actorName || 'unknown'],
     ['Actor ID', a.actorId],
     ['Target', a.targetType ? (a.targetType + (a.targetId ? ' · ' + a.targetId : '')) : ''],
@@ -706,6 +943,19 @@ function wire() {
   $('#adduser-open').addEventListener('click', openAddUser);
   $('#adduser-cancel').addEventListener('click', closeAddUser);
   $('#nu-create').addEventListener('click', createUserFromForm);
+  // tenants (owner)
+  $('#seg-tenants').addEventListener('click', () => showSection('tenants'));
+  $('#treload').addEventListener('click', loadTenants);
+  $('#tsearch').addEventListener('input', (e) => { tenantFilter = e.target.value.trim(); renderTenants(); });
+  $('#newtenant-open').addEventListener('click', openNewTenant);
+  $('#newtenant-cancel').addEventListener('click', closeNewTenant);
+  $('#newtenant-create').addEventListener('click', createTenantFromForm);
+  $('#nt2-password').addEventListener('keydown', (e) => { if (e.key === 'Enter') createTenantFromForm(); });
+  $('#tadmin-cancel').addEventListener('click', closeAddTenantAdmin);
+  $('#tadmin-create').addEventListener('click', createTenantAdminFromForm);
+  $('#ta-password').addEventListener('keydown', (e) => { if (e.key === 'Enter') createTenantAdminFromForm(); });
+  $('#aviary-back').addEventListener('click', () => showSection('tenants'));
+  $('#atenant').addEventListener('change', (e) => { auditState.tenantId = e.target.value; auditState.page = 1; loadAudit(); });
   $('#set-test').addEventListener('click', testProxy);
   $('#admin-save').addEventListener('click', saveAdminSettings);
   // audit log
@@ -758,6 +1008,7 @@ function wire() {
     if (action === 'newTab') openNewTab();
     else if (action === 'settings') openAdmin('settings');
     else if (action === 'users') openAdmin('users');
+    else if (action === 'tenants') openAdmin('tenants');
     else if (action === 'history') openHistory();
     else if (action === 'toggleTheme') toggleTheme();
     else if (action === 'focusAddress') { const a = $('#address'); a.focus(); a.select(); }
@@ -772,6 +1023,11 @@ function wire() {
     hideLogin();
     await refreshAuth();
     applyRole();
+    // Fresh session: forget console state from any previous account.
+    aviaryCtx.tenantId = null; aviaryCtx.tenantName = '';
+    auditState.tenantId = ''; tenantsCache = [];
+    // The owner has no proxy and so no tabs — land straight in its console.
+    if (isOwner()) openAdmin('tenants');
   });
   window.api.on('clicker:tick', ({ id, done, max, sessionDone, running, paused }) => {
     const t = findTab(id);

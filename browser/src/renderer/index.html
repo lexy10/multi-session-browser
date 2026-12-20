@@ -187,11 +187,43 @@
       <h2>Add a user</h2>
       <div class="field"><label for="nu-username">Username</label><input id="nu-username" type="text" autocomplete="off" /></div>
       <div class="field"><label for="nu-password">Password</label><input id="nu-password" type="password" autocomplete="off" placeholder="at least 6 characters" /></div>
-      <div class="field"><label for="nu-role">Role</label><select id="nu-role"><option value="USER">User</option><option value="ADMIN">Admin</option></select></div>
+      <div class="field"><label for="nu-role">Role</label><select id="nu-role"><option value="USER">User — browses with this tenant's Aviary</option><option value="ADMIN">Admin — co-admin of this tenant</option></select></div>
+      <p class="muted modal-note" id="adduser-scope"></p>
       <p class="muted warn" id="adduser-error"></p>
       <div class="modal-actions">
         <button id="adduser-cancel" class="ghost-btn">Cancel</button>
         <button id="nu-create" class="primary-btn">Add user</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- New-tenant modal (owner) -->
+  <div id="newtenant-modal" class="modal hidden">
+    <div class="modal-card">
+      <h2>New tenant</h2>
+      <p class="muted modal-note">A tenant gets its own Aviary and its own users. Its admin can add users, and everyone in it browses with that tenant's Aviary.</p>
+      <div class="field"><label for="nt2-name">Tenant name</label><input id="nt2-name" type="text" autocomplete="off" placeholder="admin2" /></div>
+      <div class="field"><label for="nt2-admin">First admin username</label><input id="nt2-admin" type="text" autocomplete="off" placeholder="admin2" /></div>
+      <div class="field"><label for="nt2-password">Admin password</label><input id="nt2-password" type="password" autocomplete="off" placeholder="at least 6 characters" /></div>
+      <label class="toggle-row"><input type="checkbox" id="nt2-open-aviary" checked /> <span>Set up its Aviary next</span></label>
+      <p class="muted warn" id="newtenant-error"></p>
+      <div class="modal-actions">
+        <button id="newtenant-cancel" class="ghost-btn">Cancel</button>
+        <button id="newtenant-create" class="primary-btn">Create tenant</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Add-tenant-admin modal (owner) -->
+  <div id="tadmin-modal" class="modal hidden">
+    <div class="modal-card">
+      <h2 id="tadmin-title">Add admin</h2>
+      <div class="field"><label for="ta-username">Username</label><input id="ta-username" type="text" autocomplete="off" /></div>
+      <div class="field"><label for="ta-password">Password</label><input id="ta-password" type="password" autocomplete="off" placeholder="at least 6 characters" /></div>
+      <p class="muted warn" id="tadmin-error"></p>
+      <div class="modal-actions">
+        <button id="tadmin-cancel" class="ghost-btn">Cancel</button>
+        <button id="tadmin-create" class="primary-btn">Add admin</button>
       </div>
     </div>
   </div>
@@ -210,8 +242,10 @@
   <!-- Admin console (full-page, admin only) -->
   <div id="admin-screen" class="admin-screen hidden">
     <div class="admin-topbar">
-      <div class="admin-title">Admin Console <span class="admin-tag">admin</span></div>
+      <div class="admin-title">Admin Console <span class="admin-tag" id="admin-role-tag">admin</span></div>
+      <span class="tenant-chip hidden" id="admin-tenant-chip" title="Your tenant"></span>
       <div class="admin-nav">
+        <button class="seg hidden" id="seg-tenants" data-section="tenants">Tenants</button>
         <button class="seg active" id="seg-users" data-section="users">Users</button>
         <button class="seg" id="seg-settings" data-section="settings">Aviary</button>
         <button class="seg" id="seg-audit" data-section="audit">Audit log</button>
@@ -219,8 +253,32 @@
       <button id="admin-back" class="pill-btn">← Back to browsing</button>
     </div>
 
+    <!-- Tenants section (owner only) -->
+    <div id="admin-tenants" class="admin-section hidden">
+      <div class="metric-row">
+        <div class="metric"><div class="metric-label">Tenants</div><div class="metric-value" id="mt-tenants">–</div></div>
+        <div class="metric"><div class="metric-label">Accounts</div><div class="metric-value" id="mt-accounts">–</div></div>
+        <div class="metric"><div class="metric-label">Aviary set up</div><div class="metric-value" id="mt-aviary">–</div></div>
+      </div>
+      <div class="admin-toolbar">
+        <div class="search-wrap">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>
+          <input id="tsearch" type="text" placeholder="Search tenants or admins…" autocomplete="off" />
+        </div>
+        <span class="spacer"></span>
+        <button id="newtenant-open" class="primary-btn" type="button">+ New tenant</button>
+        <button id="treload" class="ghost-btn" type="button">Refresh</button>
+      </div>
+      <p class="muted warn" id="admin-tenants-error"></p>
+      <div class="tenant-list" id="tenants-list"></div>
+    </div>
+
     <!-- Users section -->
     <div id="admin-users" class="admin-section">
+      <div class="section-intro">
+        <h3 class="card-title">Users</h3>
+        <p class="muted" id="users-scope">Accounts in your tenant. They all browse with your tenant's Aviary.</p>
+      </div>
       <div class="admin-toolbar">
         <div class="search-wrap">
           <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>
@@ -239,14 +297,31 @@
       </div>
     </div>
 
-    <!-- Proxy settings section -->
+    <!-- Aviary (proxy settings) section — always scoped to ONE tenant -->
     <div id="admin-settings" class="admin-section hidden">
+      <button id="aviary-back" class="link-btn hidden" type="button">← All tenants</button>
+      <div class="aviary-head">
+        <div class="aviary-mark" id="aviary-mark">A</div>
+        <div class="aviary-head-text">
+          <div class="aviary-title">Aviary <span class="aviary-tenant" id="aviary-tenant"></span></div>
+          <div class="muted" id="aviary-scope">Applies to every account in this tenant. Secrets are stored encrypted on the server.</div>
+        </div>
+        <span class="badge badge-idle" id="aviary-state">…</span>
+      </div>
+
       <div class="admin-card">
-        <h3 class="card-title">Aviary</h3>
-        <p class="muted card-sub">Central config — applies to every client. Secrets are stored encrypted on the server.</p>
+        <h3 class="card-title">Credentials</h3>
+        <p class="muted card-sub">Raven is never sent back to this screen — leave it blank to keep the stored one.</p>
         <div class="settings-grid">
           <div class="field"><label for="set-username">Finch</label><input id="set-username" type="text" autocomplete="off" /></div>
           <div class="field"><label for="set-password">Raven</label><input id="set-password" type="password" placeholder="unchanged" autocomplete="off" /></div>
+        </div>
+      </div>
+
+      <div class="admin-card">
+        <h3 class="card-title">Route</h3>
+        <p class="muted card-sub">Where this tenant's tabs exit, and how long one exit stays sticky.</p>
+        <div class="settings-grid">
           <div class="field"><label for="set-endpoint">Heron</label><input id="set-endpoint" type="text" autocomplete="off" /></div>
           <div class="field"><label for="set-duration">Swift</label><input id="set-duration" type="number" min="1" max="1440" /></div>
           <div class="field"><label for="set-country">Sparrow</label><input id="set-country" type="text" placeholder="blank = pool" autocomplete="off" /></div>
@@ -266,7 +341,8 @@
             </select>
           </div>
         </div>
-        <label class="toggle-row"><input type="checkbox" id="set-globallock" /> <span>Lock all (non-admin) clients</span></label>
+        <label class="toggle-row"><input type="checkbox" id="set-globallock" /> <span id="set-globallock-label">Lock all users in this tenant</span></label>
+        <p class="muted toggle-sub">Admins are never locked, so they keep control.</p>
       </div>
 
       <div class="admin-actionbar">
@@ -297,6 +373,10 @@
           <option value="LOCK_ALL">Lock all</option>
           <option value="UNLOCK_ALL">Unlock all</option>
           <option value="FORCE_LOGOUT">Force logout</option>
+          <option value="TENANT_CREATE">Tenant created</option>
+        </select>
+        <select id="atenant" class="audit-filter hidden" title="Tenant">
+          <option value="">All tenants</option>
         </select>
         <span class="spacer"></span>
         <button id="areload" class="ghost-btn" type="button">Refresh</button>

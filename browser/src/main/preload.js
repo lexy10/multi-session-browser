@@ -48,6 +48,16 @@ contextBridge.exposeInMainWorld('api', {
     audit: (params) => ipcRenderer.invoke('admin:audit:list', params)
   },
 
+  // ---- owner (tenants) ----
+  owner: {
+    listTenants: () => ipcRenderer.invoke('owner:tenants:list'),
+    createTenant: (dto) => ipcRenderer.invoke('owner:tenants:create', dto),
+    getTenantSettings: (id) => ipcRenderer.invoke('owner:tenants:getSettings', { id }),
+    updateTenantSettings: (id, dto) => ipcRenderer.invoke('owner:tenants:updateSettings', { id, dto }),
+    addTenantAdmin: (id, dto) => ipcRenderer.invoke('owner:tenants:addAdmin', { id, dto }),
+    updateTenantAdmin: (id, userId, dto) => ipcRenderer.invoke('owner:tenants:updateAdmin', { id, userId, dto })
+  },
+
   // ---- auto-clicker ----
   clicker: {
     getSettings: () => ipcRenderer.invoke('clicker:getSettings'),

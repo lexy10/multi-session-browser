@@ -15,13 +15,13 @@ const ICON_PATH = path.join(__dirname, '..', '..', 'build', 'icon.png');
 
 let mainWindow = null;
 let browserStarted = false;
-let currentUser = null; // { id, username, role }
+let currentUser = null; // { id, username, role, tenantId, tenantName }
 let locked = false;
 
-// Standalone mode: this build runs fully offline — no login, no backend. Decodo
-// proxy config lives in the local store; the Admin console stays reachable for
-// the Aviary (proxy settings) only. Flip to false to restore backend/login.
-const STANDALONE = true;
+// Backend mode: accounts log in against the management backend and receive their
+// tenant's Decodo settings from it. Set to true for a fully offline build (no
+// login, no backend; Decodo config in the local store, Aviary-only console).
+const STANDALONE = false;
 
 /** Load the locally-stored Decodo proxy config into the in-memory remoteConfig. */
 function applyLocalConfig() {
@@ -57,7 +57,10 @@ function sendToRenderer(channel, payload) {
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(channel, payload);
 }
 
-const isAdmin = () => currentUser && currentUser.role === 'ADMIN';
+// ADMIN = tenant admin (its own users + Aviary); OWNER = above all tenants (tenants).
+const isAdmin = () => Boolean(currentUser && currentUser.role === 'ADMIN');
+const isOwner = () => Boolean(currentUser && currentUser.role === 'OWNER');
+const hasConsole = () => isAdmin() || isOwner();
 
 // ---- Auth / session flow --------------------------------------------------
 
@@ -69,7 +72,9 @@ async function startBrowser() {
     const pruned = store.pruneTabPartitions(store.getTabs().map((t) => t.id));
     if (pruned) console.log('[main] pruned', pruned, 'orphaned tab partitions');
     const restored = await tabManager.restoreTabs();
-    if (!restored) await tabManager.createTab({ locInput: { auto: true } });
+    // The owner has no tenant and so no proxy: don't open a tab that can't load;
+    // it lands in the admin console instead (see renderer).
+    if (!restored && !isOwner()) await tabManager.createTab({ locInput: { auto: true } });
     console.log('[main] browser started; tabs =', tabManager.listSummaries().length);
   } catch (e) {
     console.error('[main] startBrowser ERROR:', (e && e.stack) || e);
@@ -102,15 +107,21 @@ async function ensureStarted() {
 
 /** Apply everything needed once we hold a valid session for `user`. */
 async function applyAuthenticated(user) {
-  currentUser = { id: user.id, username: user.username, role: user.role };
-  // Pull central config the browser needs to run.
+  currentUser = {
+    id: user.id,
+    username: user.username,
+    role: user.role,
+    tenantId: user.tenantId || null,
+    tenantName: user.tenantName || null
+  };
+  // Pull the config the browser needs to run: this account's tenant settings.
   try {
     const cfg = await backend.getEffectiveSettings();
     remoteConfig.set(cfg);
     tabManager.setDataSaver(cfg.dataSaver || 'balanced');
-    // Admins are never locked — matches the realtime gateway, so "Lock all"
-    // (or an account lock) can never strand an admin out of their own console.
-    locked = user.role !== 'ADMIN' && Boolean(user.locked || cfg.globalLock);
+    // Only USER accounts can be locked — matches the realtime gateway, so "Lock
+    // all" (or an account lock) never strands an admin or the owner.
+    locked = user.role === 'USER' && Boolean(user.locked || cfg.globalLock);
   } catch (e) {
     console.error('[main] could not load settings:', e.message);
   }
@@ -210,13 +221,18 @@ ipcMain.handle('history:mine:clear', apiCall(() => backend.clearMyHistory()));
 
 // ---- IPC: admin (backend-proxied; backend also enforces the role) ---------
 
-function adminCall(fn) {
+function guarded(allowed, label, fn) {
   return async (_e, ...args) => {
-    if (!isAdmin()) return { ok: false, error: 'Admin only' };
+    if (!allowed()) return { ok: false, error: label };
     try { return { ok: true, data: await fn(...args) }; }
     catch (err) { return { ok: false, error: err.message }; }
   };
 }
+// Tenant-admin endpoints (own users + own Aviary), owner endpoints (tenants), and
+// endpoints both consoles use (audit). The backend enforces all of this too.
+const adminCall = (fn) => guarded(isAdmin, 'Admin only', fn);
+const ownerCall = (fn) => guarded(isOwner, 'Owner only', fn);
+const consoleCall = (fn) => guarded(hasConsole, 'Admin only', fn);
 
 ipcMain.handle('admin:users:list', adminCall((params) => backend.listUsers(params)));
 ipcMain.handle('admin:users:create', adminCall((dto) => backend.createUser(dto)));
@@ -267,7 +283,15 @@ ipcMain.handle('admin:control:lockAll', adminCall(() => backend.lockAll()));
 ipcMain.handle('admin:control:unlockAll', adminCall(() => backend.unlockAll()));
 ipcMain.handle('admin:control:logoutUser', adminCall(({ id }) => backend.logoutUser(id)));
 ipcMain.handle('admin:history:user', adminCall(({ userId, params }) => backend.adminUserHistory(userId, params)));
-ipcMain.handle('admin:audit:list', adminCall((params) => backend.adminAudit(params)));
+ipcMain.handle('admin:audit:list', consoleCall((params) => backend.adminAudit(params)));
+
+// ---- IPC: owner (tenants) -------------------------------------------------
+ipcMain.handle('owner:tenants:list', ownerCall(() => backend.listTenants()));
+ipcMain.handle('owner:tenants:create', ownerCall((dto) => backend.createTenant(dto)));
+ipcMain.handle('owner:tenants:getSettings', ownerCall(({ id }) => backend.getTenantSettings(id)));
+ipcMain.handle('owner:tenants:updateSettings', ownerCall(({ id, dto }) => backend.updateTenantSettings(id, dto)));
+ipcMain.handle('owner:tenants:addAdmin', ownerCall(({ id, dto }) => backend.addTenantAdmin(id, dto)));
+ipcMain.handle('owner:tenants:updateAdmin', ownerCall(({ id, userId, dto }) => backend.updateTenantAdmin(id, userId, dto)));
 
 // ---- Native menus ---------------------------------------------------------
 
@@ -290,10 +314,11 @@ ipcMain.handle('menu:app', (_e, pos) => {
     },
     { label: 'Toggle Light / Dark', click: () => sendMenuAction('toggleTheme') }
   ];
-  if (isAdmin()) {
+  if (hasConsole()) {
+    const target = STANDALONE ? 'settings' : (isOwner() ? 'tenants' : 'users');
     items.push(
       { type: 'separator' },
-      { label: STANDALONE ? 'Proxy Settings' : 'Open Admin Console', click: () => sendMenuAction(STANDALONE ? 'settings' : 'users') }
+      { label: STANDALONE ? 'Proxy Settings' : 'Open Admin Console', click: () => sendMenuAction(target) }
     );
   }
   items.push(

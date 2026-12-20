@@ -435,3 +435,84 @@ button { font-family: inherit; transition: background .12s ease, border-color .1
 }
 /* Modal never taller than the window, even at the minimum height */
 .modal-card { max-height: calc(100vh - 24px); overflow-y: auto; }
+
+/* ===================================================================
+   Admin console — tenants + Aviary (multi-tenant revamp)
+   Flat surfaces, hairline borders, one accent. Theme vars only.
+   =================================================================== */
+:root { --warn: #b45309; --warn-soft: rgba(217, 119, 6, 0.12); }
+:root[data-theme="dark"] { --warn: #fbbf24; --warn-soft: rgba(251, 191, 36, 0.12); }
+
+/* top bar: segmented control + tenant chip */
+.admin-topbar { padding: 12px 22px; gap: 12px; }
+.admin-title { letter-spacing: -.01em; }
+.admin-nav { background: var(--surface-2); border: 1px solid var(--border); border-radius: 11px; padding: 3px; gap: 2px; margin-left: 6px; }
+.seg { border: none; border-radius: 8px; height: 30px; padding: 0 14px; background: transparent; }
+.seg:hover { background: var(--surface-3); color: var(--text); }
+.seg.active { background: var(--surface); color: var(--accent-strong); border: none; box-shadow: 0 0 0 1px var(--border); }
+.tenant-chip { font-size: 12px; font-weight: 600; color: var(--accent-strong); background: var(--accent-soft); border-radius: 999px; padding: 4px 11px; white-space: nowrap; }
+
+/* section intro */
+.section-intro { margin-bottom: 14px; }
+.section-intro .card-title { font-size: 18px; letter-spacing: -.01em; margin-bottom: 2px; }
+.section-intro .muted { font-size: 12.5px; }
+
+/* metric tiles (owner overview) */
+.metric-row { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-bottom: 18px; }
+.metric { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px; }
+.metric-label { font-size: 11.5px; color: var(--muted); font-weight: 550; }
+.metric-value { font-size: 24px; font-weight: 650; margin-top: 4px; letter-spacing: -.02em; font-variant-numeric: tabular-nums; }
+
+/* tenant cards */
+.tenant-list { display: flex; flex-direction: column; gap: 12px; }
+.tenant-card { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 16px 18px; transition: border-color .12s ease; }
+.tenant-card:hover { border-color: var(--accent); }
+.tc-head { display: flex; align-items: center; gap: 12px; }
+.tc-avatar { flex: 0 0 auto; width: 38px; height: 38px; border-radius: 10px; display: flex; align-items: center; justify-content: center; color: #fff; font-weight: 700; font-size: 15px; }
+.tc-titles { flex: 1; min-width: 0; }
+.tc-name { font-size: 15px; font-weight: 650; letter-spacing: -.01em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tc-meta { font-size: 12px; color: var(--muted); margin-top: 2px; }
+.tc-facts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-top: 14px; padding: 12px 14px; background: var(--surface-2); border-radius: 10px; }
+.tc-label { font-size: 10.5px; font-weight: 650; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; }
+.tc-value { font-size: 13px; margin-top: 3px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tc-admins { margin-top: 14px; }
+.tc-admins > .tc-label { margin-bottom: 2px; }
+.tc-admin { display: flex; align-items: center; gap: 8px; padding: 8px 0; border-top: 1px solid var(--border); }
+.tc-admin:first-of-type { border-top: none; }
+.tc-admin-name { font-weight: 600; font-size: 13px; }
+.tc-actions { display: flex; gap: 8px; margin-top: 14px; flex-wrap: wrap; }
+
+/* toolbar filters: beat the generic `.admin-section select { width:100% }` */
+.admin-toolbar .audit-filter { flex: 0 0 auto; width: auto; min-width: 150px; max-width: 220px; }
+
+/* status pills */
+.pill { flex: 0 0 auto; font-size: 11px; font-weight: 600; padding: 3px 10px; border-radius: 999px; white-space: nowrap; }
+.pill-ok { background: rgba(5, 150, 105, .12); color: var(--ok); }
+.pill-err { background: rgba(220, 38, 38, .10); color: var(--danger); }
+.pill-warn { background: var(--warn-soft); color: var(--warn); }
+.pill-neutral { background: var(--surface-2); color: var(--muted); border: 1px solid var(--border); }
+
+/* empty state */
+.empty-state { text-align: center; padding: 44px 20px; border: 1px dashed var(--border); border-radius: 14px; background: var(--surface); }
+.empty-title { font-size: 15px; font-weight: 650; margin-bottom: 4px; }
+
+/* Aviary: header card naming the tenant it applies to */
+.link-btn { background: none; border: none; color: var(--accent-strong); font-size: 13px; font-weight: 600; padding: 0; margin: 0 0 12px; cursor: pointer; }
+.link-btn:hover { text-decoration: underline; }
+.aviary-head { display: flex; align-items: center; gap: 14px; background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 16px 18px; }
+.aviary-mark { flex: 0 0 auto; width: 44px; height: 44px; border-radius: 12px; display: flex; align-items: center; justify-content: center; color: #fff; font-weight: 700; font-size: 18px; background: var(--accent); }
+.aviary-head-text { flex: 1; min-width: 0; }
+.aviary-title { font-size: 18px; font-weight: 650; letter-spacing: -.01em; }
+.aviary-tenant { font-size: 12.5px; font-weight: 600; color: var(--accent-strong); background: var(--accent-soft); border-radius: 999px; padding: 3px 10px; margin-left: 8px; vertical-align: middle; }
+.aviary-tenant:empty { display: none; }
+.aviary-head-text .muted { margin-top: 3px; font-size: 12.5px; }
+.toggle-sub { margin: 6px 0 0 26px; }
+.modal-note { margin: 6px 0 0; }
+/* keep Save in reach on long forms */
+#admin-settings .admin-actionbar { position: sticky; bottom: 0; background: var(--bg); padding: 14px 0 6px; margin-top: 16px; border-top: 1px solid var(--border); }
+
+@media (max-width: 560px) {
+  .metric-row, .tc-facts { grid-template-columns: 1fr; }
+  .tc-head { flex-wrap: wrap; }
+  .tenant-chip { display: none; }
+}
