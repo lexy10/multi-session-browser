@@ -2,6 +2,7 @@ import { Body, Controller, Get, Post, UseGuards } from '@nestjs/common';
 import { Throttle, ThrottlerGuard } from '@nestjs/throttler';
 import { AuthService } from './auth.service';
 import { LoginDto } from './dto/login.dto';
+import { ChangePasswordDto } from './dto/change-password.dto';
 import { JwtAuthGuard } from './jwt-auth.guard';
 import { CurrentUser, AuthUser } from '../common/current-user.decorator';
 import { ClientIp } from '../common/client-ip.decorator';
@@ -42,6 +43,31 @@ export class AuthController {
       });
       throw e;
     }
+  }
+
+  /**
+   * Any signed-in account (owner, admin or user) changes its own password.
+   * Needs the current password; throttled like login so a stolen session can't
+   * brute-force it.
+   */
+  @Throttle({ default: { limit: 5, ttl: 60000 } })
+  @UseGuards(JwtAuthGuard, ThrottlerGuard)
+  @Post('change-password')
+  async changePassword(@CurrentUser() user: AuthUser, @Body() dto: ChangePasswordDto, @ClientIp() ip: string) {
+    try {
+      await this.auth.changePassword(user.id, dto.currentPassword, dto.newPassword);
+    } catch (e) {
+      await this.audit.record({
+        action: 'PASSWORD_CHANGE_FAILED', actorId: user.id, actorName: user.username,
+        targetType: 'USER', targetId: user.id, detail: 'Own password change refused', tenantId: user.tenantId, ip,
+      });
+      throw e;
+    }
+    await this.audit.record({
+      action: 'PASSWORD_CHANGE', actorId: user.id, actorName: user.username,
+      targetType: 'USER', targetId: user.id, detail: 'Changed own password', tenantId: user.tenantId, ip,
+    });
+    return { ok: true };
   }
 
   @UseGuards(JwtAuthGuard)
