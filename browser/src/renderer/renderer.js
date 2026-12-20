@@ -7,7 +7,8 @@ const state = {
   activeId: null,
   user: null,        // { id, username, role, tenantId, tenantName }
   hasProxy: false,
-  backendUrl: ''
+  backendUrl: '',
+  grid: { on: false, tiles: [], bar: 40, header: 30, notShown: 0 }
 };
 
 // ---------- helpers ----------
@@ -51,10 +52,15 @@ function renderTabs() {
     const indicator = t.loading
       ? el('div', { class: 'spinner' })
       : el('div', { class: 'dot', style: `background:${countryColor(cc)}` });
+    const c = clickerOf(t);
+    const badge = c.paused
+      ? el('span', { class: 'tab-clk paused', text: '⏸', title: pauseText(c) })
+      : (c.running ? el('span', { class: 'tab-clk run', text: String(c.done), title: `Auto-clicking · ${c.done} clicks` }) : null);
     const tabEl = el('div', {
-      class: 'tab' + (t.id === state.activeId ? ' active' : ''),
+      class: 'tab' + (t.id === state.activeId ? ' active' : '') + (c.paused ? ' clk-paused' : ''),
       title: t.title || t.url,
-      onclick: () => window.api.activateTab(t.id),
+      // In grid view a tab click opens that tab full-size.
+      onclick: () => (state.grid.on ? window.api.grid.open(t.id) : window.api.activateTab(t.id)),
       oncontextmenu: (e) => { e.preventDefault(); window.api.activateTab(t.id); window.api.showTabMenu(t.id, { x: e.clientX, y: e.clientY }); }
     }, [
       indicator,
@@ -62,6 +68,7 @@ function renderTabs() {
         el('div', { class: 'tab-title', text: t.title || 'New Tab' }),
         el('div', { class: 'tab-sub', text: sub })
       ]),
+      badge,
       closeBtn
     ]);
     container.appendChild(tabEl);
@@ -936,7 +943,99 @@ function renderClickerButton() {
     : '';
 }
 
+// ---------- grid view ----------
+function pauseText(c) {
+  return c.pauseReason === 'blind'
+    ? "Paused — couldn't read the screen. Check the game, then Resume."
+    : 'Paused — a popup it doesn\'t recognise (maybe deposit / insufficient funds). Check, then Resume.';
+}
+
+function clickerStatus(c) {
+  if (c.paused) return { cls: 'paused', text: c.pauseReason === 'blind' ? "Paused · can't see" : 'Paused · popup' };
+  if (c.running) return { cls: 'run', text: c.max > 0 ? `Clicking ${c.done}/${c.max}` : `Clicking ${c.done}` };
+  if (c.done > 0) return { cls: 'done', text: `Done ${c.done}` };
+  if (c.hasSpin) return { cls: 'ready', text: 'Ready' };
+  return { cls: 'idle', text: 'Not set up' };
+}
+
+function gridBtn(label, cls, title, fn) {
+  return el('button', { class: 'gt-btn ' + cls, title, text: label,
+    onclick: (e) => { e.stopPropagation(); fn(); } });
+}
+
+function renderGrid() {
+  const g = state.grid;
+  const layer = $('#grid-layer');
+  const btn = $('#grid-btn');
+  if (btn) {
+    btn.classList.toggle('on', g.on);
+    btn.title = g.on ? 'Back to one tab at a time' : 'Show every tab at once (grid view)';
+    $('#grid-btn-label').textContent = g.on ? 'Single view' : 'Grid';
+    btn.disabled = !g.on && state.tabs.length === 0;
+  }
+  layer.classList.toggle('hidden', !g.on);
+  if (!g.on) return;
+
+  $('#grid-bar').style.height = g.bar + 'px';
+  let running = 0, paused = 0, ready = 0;
+  for (const t of state.tabs) {
+    const c = clickerOf(t);
+    if (c.running) running++;
+    else if (c.paused) paused++;
+    else if (c.hasSpin) ready++;
+  }
+  const parts = [plural(state.tabs.length, 'tab'), `${running} clicking`];
+  if (paused) parts.push(`${paused} paused`);
+  if (g.notShown) parts.push(`${g.notShown} not shown (still running)`);
+  $('#grid-summary').textContent = parts.join(' · ');
+  $('#grid-summary').classList.toggle('has-paused', paused > 0);
+  $('#grid-startall').disabled = ready === 0;
+  $('#grid-stopall').disabled = running + paused === 0;
+
+  const wrap = $('#grid-tiles');
+  wrap.innerHTML = '';
+  for (const tile of g.tiles) {
+    const t = findTab(tile.id);
+    if (!t) continue;
+    const c = clickerOf(t);
+    const st = clickerStatus(c);
+    const cc = t.location.direct ? null : t.location.country;
+    const btns = [];
+    if (c.paused) {
+      btns.push(gridBtn('Resume', 'go', 'Resume clicking (check the game first)', () => window.api.clicker.resume(t.id)));
+      btns.push(gridBtn('Stop', 'stop', 'Stop clicking', () => window.api.clicker.stop(t.id)));
+    } else if (c.running) {
+      btns.push(gridBtn('Stop', 'stop', 'Stop clicking', () => window.api.clicker.stop(t.id)));
+    } else if (c.hasSpin) {
+      btns.push(gridBtn('Start', 'go', 'Start auto-clicking this tab', () => window.api.clicker.start(t.id)));
+    }
+    btns.push(gridBtn('⤢', 'ghost', 'Open this tab full-size', () => window.api.grid.open(t.id)));
+    const head = el('div', { class: 'gt-head', style: `height:${g.header}px`,
+      title: c.paused ? pauseText(c) : (t.url || ''),
+      onclick: () => window.api.activateTab(t.id),
+      ondblclick: () => window.api.grid.open(t.id) }, [
+      t.loading ? el('div', { class: 'spinner' }) : el('span', { class: 'dot', style: `background:${countryColor(cc)}` }),
+      el('span', { class: 'gt-title', text: t.title || t.location.label || 'Tab' }),
+      el('span', { class: 'gt-status ' + st.cls, text: st.text }),
+      el('span', { class: 'gt-btns' }, btns)
+    ]);
+    const card = tile.card;
+    wrap.appendChild(el('div', {
+      class: 'grid-tile' + (t.id === state.activeId ? ' active' : '') + (c.paused ? ' paused' : '') + (c.running ? ' running' : ''),
+      style: `left:${card.x}px;top:${card.y}px;width:${card.width}px;height:${card.height}px`
+    }, [head, el('div', { class: 'gt-body' })]));
+  }
+}
+
+function toggleGrid() {
+  return window.api.grid.set(!state.grid.on).then((g) => { if (g) { state.grid = g; renderGrid(); } });
+}
+
 function wire() {
+  $('#grid-btn').addEventListener('click', toggleGrid);
+  $('#grid-exit').addEventListener('click', toggleGrid);
+  $('#grid-startall').addEventListener('click', () => window.api.clicker.startAll());
+  $('#grid-stopall').addEventListener('click', () => window.api.clicker.stopAll());
   $('#new-tab-btn').addEventListener('click', openNewTab);
   $('#empty-new-tab').addEventListener('click', openNewTab);
   $('#theme-btn').addEventListener('click', toggleTheme);
@@ -1042,14 +1141,15 @@ function wire() {
   $('#lock-logout').addEventListener('click', () => window.api.logout());
 
   // events from main
-  window.api.on('tab:created', (t) => { upsertTab(t); renderTabs(); });
-  window.api.on('tab:updated', (t) => { upsertTab(t); renderTabs(); if (t.id === state.activeId) renderActive(); });
-  window.api.on('tab:closed', ({ id }) => { state.tabs = state.tabs.filter((t) => t.id !== id); renderTabs(); renderActive(); });
+  window.api.on('tab:created', (t) => { upsertTab(t); renderTabs(); renderGrid(); });
+  window.api.on('tab:updated', (t) => { upsertTab(t); renderTabs(); renderGrid(); if (t.id === state.activeId) renderActive(); });
+  window.api.on('tab:closed', ({ id }) => { state.tabs = state.tabs.filter((t) => t.id !== id); renderTabs(); renderActive(); renderGrid(); });
   window.api.on('tab:activated', ({ id }) => {
     state.activeId = id;
     for (const t of state.tabs) t.active = (t.id === id);
-    renderTabs(); renderActive(); reportBounds();
+    renderTabs(); renderActive(); renderGrid(); reportBounds();
   });
+  window.api.on('grid:layout', (g) => { state.grid = g; renderGrid(); });
 
   window.api.on('menu:action', (action) => {
     if (action === 'newTab') openNewTab();
@@ -1077,13 +1177,15 @@ function wire() {
     // The owner has no proxy and so no tabs — land straight in its console.
     if (isOwner()) openAdmin('tenants');
   });
-  window.api.on('clicker:tick', ({ id, done, max, sessionDone, running, paused }) => {
+  window.api.on('clicker:tick', ({ id, done, max, sessionDone, running, paused, pauseReason }) => {
     const t = findTab(id);
-    if (t) { t.clicker = Object.assign(clickerOf(t), { done, max, sessionDone, running, paused }); }
+    if (t) { t.clicker = Object.assign(clickerOf(t), { done, max, sessionDone, running, paused, pauseReason: paused ? (pauseReason || 'popup') : null }); }
     if (id === state.activeId) {
       if (!$('#clicker-modal').classList.contains('hidden')) refreshClickerUI(t);
       renderClickerButton();
     }
+    renderTabs(); // per-tab badges: background tabs click too
+    renderGrid();
   });
   window.api.on('clicker:pickend', ({ id }) => {
     if (clickerPickPending && id === state.activeId) {
@@ -1115,8 +1217,10 @@ async function init() {
   state.tabs = s.tabs || [];
   state.activeId = s.activeId;
   if (s.locked) showAdminLock();
+  try { state.grid = (await window.api.grid.get()) || state.grid; } catch (_e) {}
   renderTabs();
   renderActive();
+  renderGrid();
   reportBounds();
 }
 

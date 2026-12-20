@@ -55,6 +55,10 @@
       <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3v4"/><path d="M5 9H3"/><path d="M5 5 7 7"/><path d="M12 10l9 4-4 2-2 4-3-10z"/></svg>
       <span id="clicker-btn-label">Auto-click</span>
     </button>
+    <button id="grid-btn" class="pill-btn" title="Show every tab at once (grid view)">
+      <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><rect x="3" y="3" width="7.5" height="7.5" rx="1.5"/><rect x="13.5" y="3" width="7.5" height="7.5" rx="1.5"/><rect x="3" y="13.5" width="7.5" height="7.5" rx="1.5"/><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="1.5"/></svg>
+      <span id="grid-btn-label">Grid</span>
+    </button>
   </div>
 
   <!-- Identity bar -->
@@ -69,6 +73,19 @@
 
   <!-- Web content overlays here -->
   <div id="content-area">
+    <!-- Grid view: renderer draws the bar + tile headers; each tab's own view
+         is placed by the main process exactly over its tile's body. -->
+    <div id="grid-layer" class="hidden">
+      <div id="grid-bar">
+        <span class="grid-bar-title">Grid view</span>
+        <span id="grid-summary" class="grid-summary"></span>
+        <span class="spacer"></span>
+        <button id="grid-startall" class="grid-act" title="Start the auto-clicker on every tab that has a spin button set">&#9654; Start all</button>
+        <button id="grid-stopall" class="grid-act danger" title="Stop every tab's auto-clicker">&#9632; Stop all</button>
+        <button id="grid-exit" class="grid-act ghost" title="Back to one tab at a time">Single view</button>
+      </div>
+      <div id="grid-tiles"></div>
+    </div>
     <div id="empty-hint" class="hidden">
       <p>No tabs open.</p>
       <button id="empty-new-tab" class="primary-btn">Open a tab</button>

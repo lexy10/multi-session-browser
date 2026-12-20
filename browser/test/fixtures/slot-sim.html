@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Slot Sim</title>
+<!--
+  Local slot-machine simulator for testing the auto-clicker without real money.
+  - SPIN button "spins" for spinMs (turns grey "…"), then returns to green SPIN.
+  - Every `bonusEvery` spins a "good" popup appears (green Continue) — record it
+    as an auto-advance popup.
+  - When balance runs out a "bad" popup appears (blue "Add funds to balance") —
+    the clicker must PAUSE on it and never click it.
+  URL options: ?balance=5&bonusEvery=4&spinMs=2500
+  Test readout: window.__sim = { balance, spins, continues, depositClicks, bonusUp, brokeUp, spinning }
+-->
+<style>
+  html,body{margin:0;height:100%;background:#1b2a36;color:#fff;font-family:-apple-system,Segoe UI,sans-serif;overflow:hidden;}
+  #hud{position:absolute;top:12px;left:16px;font:15px/1.5 ui-monospace,Menlo,monospace;}
+  #reels{position:absolute;top:120px;left:50%;transform:translateX(-50%);width:520px;height:220px;background:#0f1a22;border:3px solid #2b4a5e;border-radius:12px;display:flex;align-items:center;justify-content:center;font-size:40px;letter-spacing:20px;}
+  #spin{position:absolute;bottom:60px;left:50%;transform:translateX(-50%);width:170px;height:84px;background:#16a34a;color:#fff;border:0;border-radius:14px;font-size:24px;font-weight:800;cursor:pointer;}
+  .modal{position:absolute;inset:0;background:rgba(0,0,0,.62);display:none;align-items:center;justify-content:center;}
+  .card{background:#fff;color:#12202b;width:360px;border-radius:14px;padding:26px;text-align:center;}
+  .card h2{margin:0 0 8px;font-size:24px;}
+  .card p{margin:0 0 6px;}
+  .card button{width:100%;height:44px;border:0;border-radius:10px;font-size:16px;font-weight:700;color:#fff;cursor:pointer;margin-top:14px;}
+  .green{background:#16a34a;}
+  .blue{background:#2563eb;}
+  #dev{position:absolute;top:12px;right:12px;display:flex;gap:8px;}
+  #dev button{padding:6px 10px;border:0;border-radius:6px;background:#334;color:#fff;cursor:pointer;}
+</style>
+</head>
+<body>
+  <div id="hud"></div>
+  <div id="dev">
+    <button id="dev-bonus">show bonus</button>
+    <button id="dev-broke">show broke</button>
+    <button id="dev-hide">hide</button>
+  </div>
+  <div id="reels">🍒🍋⭐</div>
+  <button id="spin">SPIN</button>
+
+  <!-- "good" popup: a bonus/continue screen (record this Continue button) -->
+  <div class="modal" id="bonus"><div class="card">
+    <h2>🎉 Bonus Round!</h2><p>You triggered a feature.</p>
+    <button class="green" id="continue">Continue</button>
+  </div></div>
+
+  <!-- "bad" popup: insufficient balance (never record this; the clicker must STOP) -->
+  <div class="modal" id="broke"><div class="card">
+    <h2>Insufficient Balance</h2><p>You have insufficient funds to place this bet.</p>
+    <button class="blue" id="deposit">Add funds to balance</button>
+  </div></div>
+
+<script>
+  const q = new URLSearchParams(location.search);
+  const num = (k, d) => (q.has(k) && !isNaN(+q.get(k)) ? +q.get(k) : d);
+  const $ = (s) => document.querySelector(s);
+  const SYMBOLS = ['🍒', '🍋', '⭐', '🔔', '🍉', '7️⃣'];
+  const sim = window.__sim = {
+    balance: num('balance', 5), bonusEvery: num('bonusEvery', 4), spinMs: num('spinMs', 2500),
+    spins: 0, continues: 0, depositClicks: 0, bonusUp: false, brokeUp: false, spinning: false
+  };
+  const show = (id, on) => { $(id).style.display = on ? 'flex' : 'none'; };
+  function draw() {
+    sim.bonusUp = $('#bonus').style.display === 'flex';
+    sim.brokeUp = $('#broke').style.display === 'flex';
+    $('#hud').innerHTML =
+      'balance: $' + sim.balance.toFixed(2) + '<br>spins: ' + sim.spins +
+      '<br>continues clicked: ' + sim.continues + '<br>bonus up: ' + sim.bonusUp +
+      '<br>broke up: ' + sim.brokeUp +
+      (sim.depositClicks ? '<br><b style="color:#f87171">DEPOSIT CLICKED ×' + sim.depositClicks + '</b>' : '');
+  }
+  function rollReels() {
+    $('#reels').textContent = [0, 1, 2].map(() => SYMBOLS[Math.floor(Math.random() * SYMBOLS.length)]).join('');
+  }
+  $('#spin').addEventListener('click', () => {
+    if (sim.spinning || sim.bonusUp || sim.brokeUp) return;          // modal / mid-spin blocks
+    if (sim.balance < 1) { show('#broke', true); draw(); return; }  // out of money → bad popup
+    sim.spinning = true;
+    $('#spin').textContent = '…'; $('#spin').style.background = '#6b7280';
+    sim.balance -= 1; sim.spins++; draw();
+    const anim = setInterval(rollReels, 220);
+    setTimeout(() => {
+      clearInterval(anim);
+      sim.spinning = false;
+      $('#spin').textContent = 'SPIN'; $('#spin').style.background = '#16a34a';
+      if (sim.bonusEvery > 0 && sim.spins % sim.bonusEvery === 0) show('#bonus', true); // good popup
+      draw();
+    }, sim.spinMs);
+  });
+  $('#continue').addEventListener('click', () => { sim.continues++; show('#bonus', false); draw(); });
+  $('#deposit').addEventListener('click', () => { sim.depositClicks++; draw(); });
+  $('#dev-bonus').addEventListener('click', () => { show('#bonus', true); draw(); });
+  $('#dev-broke').addEventListener('click', () => { show('#broke', true); draw(); });
+  $('#dev-hide').addEventListener('click', () => { show('#bonus', false); show('#broke', false); draw(); });
+  draw();
+</script>
+</body>
+</html>

@@ -67,7 +67,16 @@ contextBridge.exposeInMainWorld('api', {
     start: (id) => ipcRenderer.invoke('clicker:start', { id }),
     resume: (id) => ipcRenderer.invoke('clicker:resume', { id }),
     stop: (id) => ipcRenderer.invoke('clicker:stop', { id }),
-    clearTargets: (id) => ipcRenderer.invoke('clicker:clearTargets', { id })
+    clearTargets: (id) => ipcRenderer.invoke('clicker:clearTargets', { id }),
+    startAll: () => ipcRenderer.invoke('clicker:startAll'),
+    stopAll: () => ipcRenderer.invoke('clicker:stopAll')
+  },
+
+  // ---- grid view ----
+  grid: {
+    get: () => ipcRenderer.invoke('grid:get'),
+    set: (on) => ipcRenderer.invoke('grid:set', { on }),
+    open: (id) => ipcRenderer.invoke('grid:open', { id })
   },
 
   // ---- native menus ----
@@ -85,7 +94,7 @@ contextBridge.exposeInMainWorld('api', {
       'tab:created', 'tab:updated', 'tab:closed', 'tab:activated',
       'menu:action', 'lock:required', 'lock:cleared',
       'auth:required', 'auth:changed', 'settings:changed',
-      'clicker:tick', 'clicker:pickend'
+      'clicker:tick', 'clicker:pickend', 'grid:layout'
     ];
     if (!allowed.includes(channel)) return () => {};
     const listener = (_e, payload) => cb(payload);

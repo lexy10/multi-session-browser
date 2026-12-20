@@ -205,6 +205,13 @@ ipcMain.handle('clicker:start', (_e, { id }) => tabManager.startClicker(id));
 ipcMain.handle('clicker:resume', (_e, { id }) => tabManager.resumeClicker(id));
 ipcMain.handle('clicker:stop', (_e, { id }) => tabManager.stopClicker(id));
 ipcMain.handle('clicker:clearTargets', (_e, { id }) => tabManager.clearClickTargets(id));
+ipcMain.handle('clicker:startAll', () => tabManager.startAllClickers());
+ipcMain.handle('clicker:stopAll', () => tabManager.stopAllClickers());
+
+// ---- grid view (all tabs tiled) ----
+ipcMain.handle('grid:get', () => tabManager.getGrid());
+ipcMain.handle('grid:set', (_e, { on }) => tabManager.setGrid(Boolean(on)));
+ipcMain.handle('grid:open', (_e, { id }) => tabManager.openFromGrid(id));
 ipcMain.on('tabs:setContentBounds', (_e, rect) => tabManager.setContentBounds(rect));
 ipcMain.on('ui:openExternal', (_e, url) => { if (/^https?:\/\//i.test(url)) shell.openExternal(url); });
 ipcMain.on('ui:setOverlay', (_e, on) => { if (!locked) tabManager.setOverlayMode(Boolean(on)); });

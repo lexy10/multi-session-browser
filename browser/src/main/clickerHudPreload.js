@@ -19,11 +19,12 @@ window.addEventListener('DOMContentLoaded', () => {
 
   ipcRenderer.on('hud:update', (_e, s) => {
     const paused = Boolean(s && s.paused);
+    const blind = paused && s.pauseReason === 'blind';
     card.classList.toggle('paused', paused);
-    title.textContent = paused ? 'Paused — popup?' : 'Auto-clicking';
+    title.textContent = paused ? (blind ? "Paused — can't see game" : 'Paused — popup?') : 'Auto-clicking';
     count.textContent = s && typeof s.done === 'number' ? String(s.done) : '0';
     if (paused) {
-      sub.textContent = 'Check the game, then Resume';
+      sub.textContent = blind ? 'Screen unreadable — check, then Resume' : 'Check the game, then Resume';
     } else {
       const parts = [];
       if (s && s.max > 0) parts.push(`of ${s.max} this tab`);

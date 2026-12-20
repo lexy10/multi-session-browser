@@ -65,7 +65,27 @@ const ADVANCE_THRESH = 0.92;
 const CLICK_POLL_MS = 400;      // how often to re-check the game state while resolving
 const SPIN_START_MS = 2500;     // max wait for the spin to visibly start (button leaves idle)
 const SPIN_RESOLVE_MS = 45000;  // max wait for a spin to finish before giving up (no hang)
-const BG_RESOLVE_MS = 3500;     // background tabs can't inspect: assume a spin takes ~this long
+const NOREF_RESOLVE_MS = 3500;  // spin target with no snapshot: assume a spin takes ~this long
+
+// Every running tab is inspected the same way, watched or not: a hidden view
+// (setVisible(false)) still renders, captures live frames and takes CDP clicks,
+// even with the window covered or minimized (backgroundThrottling: false).
+// If a capture fails we can't verify the screen, so we never click blind:
+// retry briefly, then pause the tab.
+const BLIND_RETRY_MS = 1000;
+const BLIND_LIMIT = 3;
+
+// Grid view: tabs tiled in the content area. Each tile is the tab's own view
+// scaled with setZoomFactor, so the page keeps its full-size CSS layout and the
+// recorded click targets (CSS px) stay valid; only captures need scaling.
+// Zoom is per-host per-session in Chromium, and every tab has its own session,
+// so a tile's zoom never leaks into another tab.
+const GRID_MAX = 9;        // tiles shown (3×3); further tabs keep running hidden
+const GRID_BAR = 40;       // renderer's grid toolbar strip above the tiles
+const GRID_HEADER = 30;    // per-tile header (title, status, buttons) above each view
+const GRID_GAP = 10;
+const GRID_PAD = 10;
+const MIN_ZOOM = 0.25;     // Chromium's minimum zoom factor
 
 // Floating status HUD shown over the active tab while it is clicking.
 const CLICKER_HUD_PRELOAD = path.join(__dirname, 'clickerHudPreload.js');
@@ -152,6 +172,8 @@ class TabManager {
     this.order = [];           // tab ids in strip order
     this.activeId = null;
     this.bounds = { x: 0, y: 96, width: 1200, height: 700 };
+    this.gridOn = false;       // grid view (all tabs tiled) vs single active tab
+    this._gridLayout = null;   // last computed tiles while gridOn
     this.onNav = null; // set by main: (entry) => record to backend history
   }
 
@@ -419,7 +441,8 @@ class TabManager {
       url,
       loading: false,
       exitIp: null,
-      clicker: { targets: [], running: false, paused: false, timer: null, done: 0, max: 0, baseLuma: null, lastSample: 0 }
+      scale: 1, // zoom factor of the view: 1 when shown full-size, <1 as a grid tile
+      clicker: { targets: [], running: false, paused: false, pauseReason: null, blind: 0, timer: null, done: 0, max: 0, baseLuma: null, lastSample: 0 }
     };
     this.tabs.set(id, tab);
     this.order.push(id);
@@ -478,7 +501,11 @@ class TabManager {
         }
       } catch (_e) {}
     });
+    // Zoom is remembered per host, so a navigation to another site resets it.
+    // Re-assert the tab's scale or a grid tile would re-layout at tile size.
+    wc.on('dom-ready', () => this._setScale(tab, tab.scale));
     wc.on('did-navigate', (_e, url) => {
+      this._setScale(tab, tab.scale);
       // Keep the address bar showing the real target, not our internal error page.
       if (!url.startsWith('data:')) tab.url = url;
       this._applyGeolocation(tab);
@@ -508,27 +535,19 @@ class TabManager {
   activateTab(id) {
     const tab = this.tabs.get(id);
     if (!tab) return;
-
-    for (const other of this.tabs.values()) {
-      if (other.id !== id) other.view.setVisible(false);
-    }
     this.activeId = id;
-
-    if (tab.pendingUrl) {
-      const url = tab.pendingUrl;
-      tab.pendingUrl = null;
-      tab.view.webContents.loadURL(url).catch((err) => console.error('[tab] deferred load failed:', err.message));
-    }
-
-    // A renderer screen (admin console, modal, lock) may already be up — e.g. the
-    // owner's console opens before restored tabs arrive. Don't paint over it.
-    if (!this.overlayOn) {
-      tab.view.setVisible(true);
-      this._applyBounds(tab);
-    }
+    this._loadPending(tab);
+    // In grid view this only moves the highlight (and the toolbar) to the tile.
+    this._applyLayout();
     this.send('tab:activated', { id });
-    this._refreshHud(); // HUD follows the active tab
     this._persist();
+  }
+
+  _loadPending(tab) {
+    if (!tab || !tab.pendingUrl) return;
+    const url = tab.pendingUrl;
+    tab.pendingUrl = null;
+    tab.view.webContents.loadURL(url).catch((err) => console.error('[tab] deferred load failed:', err.message));
   }
 
   async closeTab(id) {
@@ -555,7 +574,8 @@ class TabManager {
       const next = this.order[this.order.length - 1];
       if (next) this.activateTab(next);
     }
-    this._refreshHud();
+    if (!this.tabs.size) this.gridOn = false;
+    this._applyLayout(); // re-tile the grid / refresh the HUD
     this._persist();
   }
 
@@ -641,27 +661,131 @@ class TabManager {
       width: Math.round(rect.width),
       height: Math.round(rect.height)
     };
-    const active = this.tabs.get(this.activeId);
-    if (active) this._applyBounds(active);
-    this._refreshHud(); // keep the floating HUD pinned top-right on resize
+    this._applyLayout(); // re-tile + keep the floating HUD pinned top-right
   }
 
-  _applyBounds(tab) {
-    tab.view.setBounds(this.bounds);
-  }
-
-  /** Hide the active view so renderer-drawn modals are visible on top. */
+  /** Hide tab views so renderer-drawn modals are visible on top. */
   setOverlayMode(on) {
     // Remember it even with no tab yet, so a tab activated later stays hidden.
+    // Hidden views keep clicking safely (they still render and take input).
     this.overlayOn = Boolean(on);
-    const tab = this.tabs.get(this.activeId);
-    if (!tab) return;
-    if (on) {
-      tab.view.setVisible(false);
-    } else {
-      tab.view.setVisible(true);
-      this._applyBounds(tab);
+    this._applyLayout();
+  }
+
+  /** Grid view on/off. Returns the layout the renderer should draw. */
+  setGrid(on) {
+    const want = Boolean(on) && this.tabs.size > 0;
+    if (want && this._pick) this._teardownPick();
+    this.gridOn = want;
+    this._applyLayout();
+    return this._gridPayload();
+  }
+
+  /** Leave the grid and show one tab full-size. */
+  openFromGrid(id) {
+    this.gridOn = false;
+    if (this.tabs.has(id)) this.activateTab(id);
+    else this._applyLayout();
+    return this._gridPayload();
+  }
+
+  getGrid() { return this._gridPayload(); }
+
+  _gridPayload() {
+    const tiles = this.gridOn ? (this._gridLayout || []) : [];
+    return {
+      on: this.gridOn,
+      bar: GRID_BAR,
+      header: GRID_HEADER,
+      tiles: tiles.map((t) => ({ id: t.id, card: t.card })),
+      notShown: this.gridOn ? Math.max(0, this.order.length - GRID_MAX) : 0
+    };
+  }
+
+  /** Zoom a tab's page; CSS layout stays full-size, only the drawing scales. */
+  _setScale(tab, z) {
+    const s = z > 0 ? z : 1;
+    tab.scale = s;
+    const wc = tab.view && tab.view.webContents;
+    if (!wc || wc.isDestroyed()) return;
+    try { if (Math.abs(wc.getZoomFactor() - s) > 1e-4) wc.setZoomFactor(s); } catch (_e) {}
+  }
+
+  /**
+   * Tiles for the first GRID_MAX tabs inside the content area. The column count
+   * is chosen to make tiles as large as possible; every tile keeps the content
+   * area's aspect ratio so the page lays out exactly as it does full-size.
+   * Rects are relative to the content area.
+   */
+  _computeGrid() {
+    const ids = this.order.slice(0, GRID_MAX);
+    const n = ids.length;
+    const B = this.bounds;
+    if (!n || B.width < 50 || B.height < 50) return [];
+    const areaW = B.width - 2 * GRID_PAD;
+    const areaH = B.height - GRID_BAR - 2 * GRID_PAD;
+    let best = null;
+    for (let cols = 1; cols <= n; cols++) {
+      const rows = Math.ceil(n / cols);
+      const tileW = (areaW - (cols - 1) * GRID_GAP) / cols;
+      const tileH = (areaH - (rows - 1) * GRID_GAP) / rows;
+      const z = Math.min(tileW / B.width, (tileH - GRID_HEADER) / B.height);
+      if (!best || z > best.z + 1e-9) best = { cols, rows, tileW, tileH, z };
     }
+    const vw = Math.max(1, Math.round(B.width * Math.min(1, Math.max(MIN_ZOOM, best.z))));
+    const scale = vw / B.width; // exact, so the CSS width is exactly the full width
+    const vh = Math.max(1, Math.round(B.height * scale));
+    // Centre the whole block of tiles in the area.
+    const usedW = best.cols * vw + (best.cols - 1) * GRID_GAP;
+    const usedH = best.rows * (vh + GRID_HEADER) + (best.rows - 1) * GRID_GAP;
+    const ox = GRID_PAD + Math.max(0, Math.floor((areaW - usedW) / 2));
+    const oy = GRID_BAR + GRID_PAD + Math.max(0, Math.floor((areaH - usedH) / 2));
+    return ids.map((id, i) => {
+      const c = i % best.cols;
+      const r = Math.floor(i / best.cols);
+      const x = ox + c * (vw + GRID_GAP);
+      const y = oy + r * (vh + GRID_HEADER + GRID_GAP);
+      return {
+        id,
+        scale,
+        card: { x, y, width: vw, height: vh + GRID_HEADER },
+        view: { x, y: y + GRID_HEADER, width: vw, height: vh }
+      };
+    });
+  }
+
+  /**
+   * Single place that decides every tab view's visibility, bounds and zoom:
+   * single view (active tab full-size, others hidden) or grid (tiles), and
+   * nothing shown while a renderer overlay is up. Hidden views keep the
+   * full-size bounds so their pages keep the same layout as when shown.
+   */
+  _applyLayout() {
+    const B = this.bounds;
+    const tiles = this.gridOn ? this._computeGrid() : null;
+    this._gridLayout = tiles;
+    const byId = new Map((tiles || []).map((t) => [t.id, t]));
+    for (const tab of this.tabs.values()) {
+      const tile = byId.get(tab.id);
+      try {
+        if (tile) {
+          this._loadPending(tab);
+          this._setScale(tab, tile.scale);
+          tab.view.setBounds({ x: B.x + tile.view.x, y: B.y + tile.view.y, width: tile.view.width, height: tile.view.height });
+          tab.shown = !this.overlayOn;
+          tab.view.setVisible(tab.shown);
+        } else {
+          this._setScale(tab, 1);
+          tab.view.setBounds(B);
+          // A renderer screen (admin console, modal, lock) may already be up —
+          // e.g. the owner's console opens before restored tabs arrive.
+          tab.shown = !tiles && tab.id === this.activeId && !this.overlayOn;
+          tab.view.setVisible(tab.shown);
+        }
+      } catch (_e) { /* view torn down mid-layout */ }
+    }
+    this.send('grid:layout', this._gridPayload());
+    this._refreshHud();
   }
 
   // ---- Auto-clicker -------------------------------------------------------
@@ -681,6 +805,7 @@ class TabManager {
       hasTarget: targets.length > 0,
       running: Boolean(c && c.running),
       paused: Boolean(c && c.paused),
+      pauseReason: (c && c.paused && c.pauseReason) || null,
       done: c ? c.done : 0,
       max: c ? c.max : 0,
       sessionDone: this._sessionClicks || 0
@@ -696,6 +821,8 @@ class TabManager {
   async startClickPick(id, role = 'spin') {
     const tab = this.tabs.get(id);
     if (!tab) return { ok: false, error: 'no such tab' };
+    // Targets are recorded on the full-size page, so picking leaves the grid.
+    if (this.gridOn) { this.gridOn = false; this._applyLayout(); }
     if (this.activeId !== id) this.activateTab(id);
     this._teardownPick();
     this._hideHud(); // don't let the HUD sit over the pick overlay
@@ -729,9 +856,7 @@ class TabManager {
     this._pick = null;
     try { this.mainWindow.contentView.removeChildView(overlay); } catch (_e) {}
     try { overlay.webContents.destroy(); } catch (_e) {}
-    const active = this.tabs.get(this.activeId);
-    if (active) { active.view.setVisible(true); this._applyBounds(active); }
-    this._refreshHud();
+    this._applyLayout();
   }
 
   /**
@@ -806,8 +931,9 @@ class TabManager {
     this._haltClicker(tab);
     tab.clicker.running = true;
     tab.clicker.paused = false;
-    // Baseline is established lazily from the first VISIBLE idle frame (below) —
-    // capturing now could catch a hidden view and defeat the dim guard.
+    tab.clicker.pauseReason = null;
+    tab.clicker.blind = 0;
+    // Baseline is established lazily from the brightest idle frame (below).
     if (freshBaseline) tab.clicker.baseLuma = null;
     this._updatePowerBlocker(); // keep the display awake while clicking
 
@@ -874,7 +1000,7 @@ class TabManager {
         const luma = await this._sampleLuma(t);
         if (!t.clicker.running) return 'stopped';
         if (luma != null && t.clicker.baseLuma != null && luma < t.clicker.baseLuma * POPUP_DIM_RATIO) {
-          this._pauseClicker(id);
+          this._pauseClicker(id, 'popup');
           return 'paused';
         }
 
@@ -889,7 +1015,7 @@ class TabManager {
           }
           // If it never visibly started, the click may have had no effect — proceed.
           if (!leftIdle && Date.now() - start >= SPIN_START_MS) return 'ready';
-        } else if (Date.now() - start >= BG_RESOLVE_MS) {
+        } else if (Date.now() - start >= NOREF_RESOLVE_MS) {
           return 'ready';
         }
       }
@@ -899,35 +1025,39 @@ class TabManager {
     const cycle = async () => {
       const t = this.tabs.get(id);
       if (!t || !t.clicker.running) return;
-      const isActive = t.id === this.activeId;
       try {
-        // On the active tab, make sure we're actually at a clean idle spinner
-        // before spinning: establish the brightness baseline, advance a known
-        // popup if one is sitting there, and hard-stop on an unknown dim popup.
-        if (isActive) {
-          const luma = await this._sampleLuma(t);
+        // Every tab — watched, hidden behind another tab, or a grid tile — must
+        // be verifiably at a clean idle spinner before we spin: establish the
+        // brightness baseline, advance a known popup if one is sitting there,
+        // and hard-stop on an unknown dim popup (deposit / insufficient funds).
+        const luma = await this._sampleLuma(t);
+        if (!t.clicker.running) return;
+        if (luma == null) {
+          // Couldn't read the screen, so we can't rule out a popup: no blind click.
+          t.clicker.blind = (t.clicker.blind || 0) + 1;
+          if (t.clicker.blind >= BLIND_LIMIT) { this._pauseClicker(id, 'blind'); return; }
+          scheduleNext(BLIND_RETRY_MS);
+          return;
+        }
+        t.clicker.blind = 0;
+        // Track the BRIGHTEST frame as the undimmed baseline. Using the first
+        // frame was fragile: resuming while a popup is up would bake the dim
+        // value in and silently disable the deposit/insufficient-balance stop
+        // for the rest of the run. Max self-corrects once a clean frame shows.
+        if (t.clicker.baseLuma == null || luma > t.clicker.baseLuma) t.clicker.baseLuma = luma;
+        if (luma < t.clicker.baseLuma * POPUP_DIM_RATIO) {
+          const adv = await firstAdvanceOnScreen(t);
           if (!t.clicker.running) return;
-          if (luma != null) {
-            // Track the BRIGHTEST frame as the undimmed baseline. Using the first
-            // frame was fragile: resuming while a popup is up would bake the dim
-            // value in and silently disable the deposit/insufficient-balance stop
-            // for the rest of the run. Max self-corrects once a clean frame shows.
-            if (t.clicker.baseLuma == null || luma > t.clicker.baseLuma) t.clicker.baseLuma = luma;
-            if (luma < t.clicker.baseLuma * POPUP_DIM_RATIO) {
-              const adv = await firstAdvanceOnScreen(t);
-              if (!t.clicker.running) return;
-              if (adv) {
-                await this._clickTarget(t, adv);
-                if (!t.clicker.running) return;
-                recordClick();
-                if (reachedLimit()) return;
-                scheduleNext(CLICK_POLL_MS); // re-check promptly after advancing
-                return;
-              }
-              this._pauseClicker(id);
-              return;
-            }
+          if (adv) {
+            await this._clickTarget(t, adv);
+            if (!t.clicker.running) return;
+            recordClick();
+            if (reachedLimit()) return;
+            scheduleNext(CLICK_POLL_MS); // re-check promptly after advancing
+            return;
           }
+          this._pauseClicker(id, 'popup');
+          return;
         }
 
         // Click spin, then wait for the game to fully resolve before pacing on.
@@ -937,13 +1067,8 @@ class TabManager {
           if (!t.clicker.running) return;
           recordClick();
           if (reachedLimit()) return;
-          if (isActive) {
-            const res = await waitForResolve();
-            if (res !== 'ready') return; // paused or stopped — do not schedule another spin
-          } else {
-            await this._sleep(BG_RESOLVE_MS); // background: approximate the spin duration
-            if (!t.clicker.running) return;
-          }
+          const res = await waitForResolve();
+          if (res !== 'ready') return; // paused or stopped — do not schedule another spin
         }
       } catch (err) {
         console.error('[clicker] cycle error (tab ' + id + '):', err && err.message);
@@ -977,17 +1102,39 @@ class TabManager {
       const t = this.tabs.get(id);
       if (t && (t.clicker.running || t.clicker.paused)) this.stopClicker(id);
     }
+    return this.listSummaries();
   }
 
-  _pauseClicker(id) {
+  /**
+   * Start the clicker on every tab that has a spin button set and isn't
+   * already clicking (paused tabs stay paused — their popup needs a look).
+   */
+  startAllClickers() {
+    let started = 0;
+    for (const id of [...this.order]) {
+      const t = this.tabs.get(id);
+      const c = t && t.clicker;
+      if (!c || c.running || c.paused || !c.targets.some((x) => x.role === 'spin')) continue;
+      this.startClicker(id);
+      started++;
+    }
+    return { started };
+  }
+
+  /**
+   * reason: 'popup' (screen dimmed by a popup we don't recognise — possibly a
+   * deposit / insufficient-funds prompt) or 'blind' (the screen couldn't be read).
+   */
+  _pauseClicker(id, reason = 'popup') {
     const tab = this.tabs.get(id);
     if (!tab) return;
     if (tab.clicker.timer) { clearTimeout(tab.clicker.timer); tab.clicker.timer = null; }
     tab.clicker.running = false;
     tab.clicker.paused = true;
+    tab.clicker.pauseReason = reason;
     this._updatePowerBlocker();
-    console.log('[clicker] paused (unknown popup) on tab', id);
-    this.send('clicker:tick', { id, done: tab.clicker.done, max: tab.clicker.max, sessionDone: this._sessionClicks || 0, running: false, paused: true });
+    console.log(`[clicker] paused (${reason}) on tab`, id);
+    this.send('clicker:tick', { id, done: tab.clicker.done, max: tab.clicker.max, sessionDone: this._sessionClicks || 0, running: false, paused: true, pauseReason: reason });
     this.send('tab:updated', this._summary(tab));
     this._refreshHud();
   }
@@ -1028,11 +1175,31 @@ class TabManager {
       await dbg.sendCommand('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', buttons: 0, clickCount: 1, pointerType: 'mouse' });
     } catch (err) {
       try {
-        wc.sendInputEvent({ type: 'mouseMove', x, y });
-        wc.sendInputEvent({ type: 'mouseDown', x, y, button: 'left', clickCount: 1 });
-        wc.sendInputEvent({ type: 'mouseUp', x, y, button: 'left', clickCount: 1 });
+        // sendInputEvent takes view (DIP) coordinates, CDP takes CSS px: scale.
+        const s = tab.scale || 1;
+        const vx = Math.round(x * s);
+        const vy = Math.round(y * s);
+        wc.sendInputEvent({ type: 'mouseMove', x: vx, y: vy });
+        wc.sendInputEvent({ type: 'mouseDown', x: vx, y: vy, button: 'left', clickCount: 1 });
+        wc.sendInputEvent({ type: 'mouseUp', x: vx, y: vy, button: 'left', clickCount: 1 });
       } catch (_e2) { /* give up this cycle */ }
     }
+  }
+
+  /**
+   * Targets are in page CSS px (recorded full-size). CDP clicks use CSS px
+   * directly, but capturePage takes view (DIP) coordinates — scale them for a
+   * zoomed grid tile.
+   */
+  _viewRect(tab, r) {
+    const s = tab.scale || 1;
+    if (s === 1) return { x: r.x, y: r.y, width: r.width, height: r.height };
+    return {
+      x: Math.floor(r.x * s),
+      y: Math.floor(r.y * s),
+      width: Math.max(1, Math.round(r.width * s)),
+      height: Math.max(1, Math.round(r.height * s))
+    };
   }
 
   // ---- image sampling (popup detection + button matching) -----------------
@@ -1062,7 +1229,7 @@ class TabManager {
     const wc = tab.view && tab.view.webContents;
     if (!wc || wc.isDestroyed()) return null;
     try {
-      const img = await wc.capturePage({ x: rect.x, y: rect.y, width: rect.width, height: rect.height });
+      const img = await wc.capturePage(this._viewRect(tab, rect));
       if (img.isEmpty()) return null;
       const size = img.getSize();
       const scale = Math.min(1, 32 / Math.max(size.width, size.height));
@@ -1077,7 +1244,7 @@ class TabManager {
     const wc = tab.view && tab.view.webContents;
     if (!wc || wc.isDestroyed() || !target.ref || !target.ref.rgb) return null;
     try {
-      const img = await wc.capturePage({ x: target.x, y: target.y, width: target.width, height: target.height });
+      const img = await wc.capturePage(this._viewRect(tab, target));
       if (img.isEmpty()) return null;
       const g = this._rgbOf(img, target.ref.w, target.ref.h);
       const ref = target.ref.rgb;
@@ -1100,12 +1267,12 @@ class TabManager {
     if (!wc || wc.isDestroyed() || !r) return null;
     try {
       const M = 36; // margin around the target so we sample the button + surround
-      const b = this.bounds;
+      const b = this.bounds; // page CSS size == the content area (grid tiles keep it)
       const x = Math.max(0, r.x - M);
       const y = Math.max(0, r.y - M);
       const width = Math.max(1, Math.min(r.width + 2 * M, b.width - x));
       const height = Math.max(1, Math.min(r.height + 2 * M, b.height - y));
-      const img = await wc.capturePage({ x, y, width, height });
+      const img = await wc.capturePage(this._viewRect(tab, { x, y, width, height }));
       if (img.isEmpty()) return null;
       const small = img.resize({ width: Math.min(40, width), quality: 'good' });
       const buf = small.getBitmap(); // BGRA
@@ -1118,7 +1285,7 @@ class TabManager {
       }
       return n ? sum / n : null;
     } catch (_e) {
-      return null; // background tabs / timing can refuse capture — skip the guard
+      return null; // capture refused (view torn down / timing) — caller won't click blind
     }
   }
 
@@ -1145,7 +1312,8 @@ class TabManager {
   _refreshHud() {
     const tab = this.tabs.get(this.activeId);
     const c = tab && tab.clicker;
-    if (this._pick || !c || (!c.running && !c.paused)) { this._hideHud(); return; }
+    // Grid tiles carry their own status headers; renderer overlays sit on top.
+    if (this._pick || this.gridOn || this.overlayOn || !c || (!c.running && !c.paused)) { this._hideHud(); return; }
     const hud = this._ensureHud();
     this._hudTabId = tab.id;
     if (!this._hudAttached) {
@@ -1173,6 +1341,7 @@ class TabManager {
       this._hud.webContents.send('hud:update', {
         running: Boolean(c.running),
         paused: Boolean(c.paused),
+        pauseReason: c.paused ? (c.pauseReason || 'popup') : null,
         done: c.done,
         max: c.max,
         sessionDone: this._sessionClicks || 0,
