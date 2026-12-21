@@ -778,7 +778,12 @@ class TabManager {
     return ids.map((id, i) => {
       const c = i % cols;
       const r = Math.floor(i / cols);
-      const cellX = GRID_PAD + c * (cellW + GRID_GAP);
+      // Centre a partial last row (5, 7, 8 tabs …) so it is balanced instead of
+      // left-aligned with an empty slot: the tiles rearrange to fill evenly.
+      const inRow = Math.min(cols, n - r * cols);
+      const rowW = inRow * cellW + (inRow - 1) * GRID_GAP;
+      const rowOx = GRID_PAD + Math.max(0, (areaW - rowW) / 2);
+      const cellX = rowOx + c * (cellW + GRID_GAP);
       const cellY = GRID_BAR + GRID_PAD + r * (cellH + GRID_GAP);
       // Centre the tile within its cell → equal margins all around.
       const x = Math.round(cellX + (cellW - vw) / 2);
