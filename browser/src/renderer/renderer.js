@@ -974,6 +974,11 @@ function renderGrid() {
     btn.disabled = !g.on && state.tabs.length === 0;
   }
   layer.classList.toggle('hidden', !g.on);
+  // In grid view, hide the tab strip + identity bar so the grid gets the whole
+  // area (and re-report bounds so the tiles grow into the reclaimed space).
+  const wasGrid = document.body.classList.contains('grid-on');
+  document.body.classList.toggle('grid-on', g.on);
+  if (wasGrid !== g.on) reportBounds();
   if (!g.on) return;
 
   $('#grid-bar').style.height = g.bar + 'px';
@@ -1010,6 +1015,7 @@ function renderGrid() {
       btns.push(gridBtn('Start', 'go', 'Start auto-clicking this tab', () => window.api.clicker.start(t.id)));
     }
     btns.push(gridBtn('⤢', 'ghost', 'Open this tab full-size', () => window.api.grid.open(t.id)));
+    btns.push(gridBtn('✕', 'x', 'Close this tab', () => window.api.closeTab(t.id)));
     const head = el('div', { class: 'gt-head', style: `height:${g.header}px`,
       title: c.paused ? pauseText(c) : (t.url || ''),
       onclick: () => window.api.activateTab(t.id),

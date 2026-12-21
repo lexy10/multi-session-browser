@@ -44,8 +44,24 @@ const CLICKER_OVERLAY_HTML = `<!doctype html><html><head><meta charset="utf-8"><
 // Pause the clicker when the brightness AT THE CLICK TARGET drops below this
 // fraction of the baseline. Modals dim the game behind them with a dark backdrop;
 // sampling the target (not the whole frame) avoids a bright centred modal card
-// cancelling out the dimming in a whole-frame average.
-const POPUP_DIM_RATIO = 0.8;
+// cancelling out the dimming in a whole-frame average. Real stop-modals (deposit /
+// insufficient funds / session expired) use a heavy ~50% black overlay, so the
+// sampled luma drops well under this; slot win/bonus animations dim more mildly.
+const POPUP_DIM_RATIO = 0.7;
+
+// A dim frame alone is not a modal: slot spins, win-line cycling and bonus
+// transitions briefly darken the screen too. Only pause if the screen STAYS dim
+// and the spin button never comes back for this long — a real stop-modal persists
+// until dismissed, an animation clears within a second or two. Deposit-safety does
+// NOT rely on this guard (the clicker only ever clicks the recorded spin + recorded
+// Continue popups, never an unknown button), so it can afford to wait and be sure.
+const POPUP_CONFIRM_MS = 4000;
+
+// The dim baseline is a running average of CLEAN IDLE frames only (the spin button
+// matches its recorded idle snapshot). Sampling only at idle means a single bright
+// win flash can't inflate the baseline and make every later frame look "dim" — the
+// bug that paused real slots after one spin. Each idle frame nudges it this much.
+const BASELINE_EMA = 0.25;
 
 // Minimum gap between popup-detection screen captures. capturePage is the
 // clicker's only heavy call, so we throttle it well below a fast click interval.
@@ -81,10 +97,10 @@ const BLIND_LIMIT = 3;
 // Zoom is per-host per-session in Chromium, and every tab has its own session,
 // so a tile's zoom never leaks into another tab.
 const GRID_MAX = 9;        // tiles shown (3×3); further tabs keep running hidden
-const GRID_BAR = 40;       // renderer's grid toolbar strip above the tiles
-const GRID_HEADER = 30;    // per-tile header (title, status, buttons) above each view
-const GRID_GAP = 10;
-const GRID_PAD = 10;
+const GRID_BAR = 36;       // renderer's grid toolbar strip above the tiles
+const GRID_HEADER = 28;    // per-tile header (title, status, buttons) above each view
+const GRID_GAP = 8;        // minimum gap between tiles (leftover width is added to it)
+const GRID_PAD = 6;        // outer padding so tiles nearly reach the window edges
 const MIN_ZOOM = 0.25;     // Chromium's minimum zoom factor
 
 // Floating status HUD shown over the active tab while it is clicking.
@@ -171,7 +187,14 @@ class TabManager {
     this.tabs = new Map();     // id -> tab record
     this.order = [];           // tab ids in strip order
     this.activeId = null;
+    // bounds = the page-layout size: the content area in SINGLE view. Every tab's
+    // page always lays out at this size (grid tiles just zoom it), so recorded
+    // click targets stay valid. It is frozen while the grid is open.
     this.bounds = { x: 0, y: 96, width: 1200, height: 700 };
+    // gridArea = the on-screen rectangle the grid may fill. In grid view the tab
+    // strip is hidden, so this is taller than `bounds` — that reclaimed space lets
+    // the tiles grow and fill the width.
+    this.gridArea = { x: 0, y: 96, width: 1200, height: 700 };
     this.gridOn = false;       // grid view (all tabs tiled) vs single active tab
     this._gridLayout = null;   // last computed tiles while gridOn
     this.onNav = null; // set by main: (entry) => record to backend history
@@ -655,12 +678,17 @@ class TabManager {
   // ---- Layout -------------------------------------------------------------
 
   setContentBounds(rect) {
-    this.bounds = {
+    const r = {
       x: Math.round(rect.x),
       y: Math.round(rect.y),
       width: Math.round(rect.width),
       height: Math.round(rect.height)
     };
+    this.gridArea = r; // on-screen area for tiles (grows when the tab strip hides)
+    // The page-layout size only tracks SINGLE view, so entering grid (which hides
+    // the tab strip and enlarges the content area) never reflows the pages and
+    // never invalidates recorded click targets.
+    if (!this.gridOn) this.bounds = { ...r };
     this._applyLayout(); // re-tile + keep the floating HUD pinned top-right
   }
 
@@ -712,18 +740,22 @@ class TabManager {
   }
 
   /**
-   * Tiles for the first GRID_MAX tabs inside the content area. The column count
-   * is chosen to make tiles as large as possible; every tile keeps the content
-   * area's aspect ratio so the page lays out exactly as it does full-size.
-   * Rects are relative to the content area.
+   * Tiles for the first GRID_MAX tabs, laid out to fill `gridArea` (the on-screen
+   * space, enlarged by hiding the tab strip). Each tile keeps `bounds`' aspect
+   * ratio — the single-view page shape — so the page lays out exactly as it did
+   * when the targets were recorded; only the drawing is zoomed. The column count
+   * is chosen to make tiles as large as possible, then any leftover horizontal
+   * space is spread into the gaps so the tiles reach both edges (full width).
+   * Rects are relative to the content area (gridArea) origin.
    */
   _computeGrid() {
     const ids = this.order.slice(0, GRID_MAX);
     const n = ids.length;
-    const B = this.bounds;
-    if (!n || B.width < 50 || B.height < 50) return [];
-    const areaW = B.width - 2 * GRID_PAD;
-    const areaH = B.height - GRID_BAR - 2 * GRID_PAD;
+    const B = this.bounds;     // page-layout size → tile aspect ratio
+    const A = this.gridArea;   // on-screen area to fill
+    if (!n || B.width < 50 || B.height < 50 || A.width < 50 || A.height < 50) return [];
+    const areaW = A.width - 2 * GRID_PAD;
+    const areaH = A.height - GRID_BAR - 2 * GRID_PAD;
     let best = null;
     for (let cols = 1; cols <= n; cols++) {
       const rows = Math.ceil(n / cols);
@@ -732,18 +764,23 @@ class TabManager {
       const z = Math.min(tileW / B.width, (tileH - GRID_HEADER) / B.height);
       if (!best || z > best.z + 1e-9) best = { cols, rows, tileW, tileH, z };
     }
+    const { cols, rows } = best;
     const vw = Math.max(1, Math.round(B.width * Math.min(1, Math.max(MIN_ZOOM, best.z))));
     const scale = vw / B.width; // exact, so the CSS width is exactly the full width
     const vh = Math.max(1, Math.round(B.height * scale));
-    // Centre the whole block of tiles in the area.
-    const usedW = best.cols * vw + (best.cols - 1) * GRID_GAP;
-    const usedH = best.rows * (vh + GRID_HEADER) + (best.rows - 1) * GRID_GAP;
-    const ox = GRID_PAD + Math.max(0, Math.floor((areaW - usedW) / 2));
+    // Push the outer columns out to the window edges (leftover width goes BETWEEN
+    // the columns, not into side bands) so there is no empty space on the left and
+    // right — only a single column is simply centred.
+    const leftoverW = Math.max(0, areaW - (cols * vw + (cols - 1) * GRID_GAP));
+    const colGap = cols > 1 ? GRID_GAP + Math.floor(leftoverW / (cols - 1)) : GRID_GAP;
+    const usedW = cols * vw + (cols - 1) * colGap;
+    const ox = GRID_PAD + Math.max(0, Math.round((areaW - usedW) / 2));
+    const usedH = rows * (vh + GRID_HEADER) + (rows - 1) * GRID_GAP;
     const oy = GRID_BAR + GRID_PAD + Math.max(0, Math.floor((areaH - usedH) / 2));
     return ids.map((id, i) => {
-      const c = i % best.cols;
-      const r = Math.floor(i / best.cols);
-      const x = ox + c * (vw + GRID_GAP);
+      const c = i % cols;
+      const r = Math.floor(i / cols);
+      const x = ox + c * (vw + colGap);
       const y = oy + r * (vh + GRID_HEADER + GRID_GAP);
       return {
         id,
@@ -762,6 +799,7 @@ class TabManager {
    */
   _applyLayout() {
     const B = this.bounds;
+    const A = this.gridArea; // grid tiles are placed within the (taller) on-screen area
     const tiles = this.gridOn ? this._computeGrid() : null;
     this._gridLayout = tiles;
     const byId = new Map((tiles || []).map((t) => [t.id, t]));
@@ -771,7 +809,7 @@ class TabManager {
         if (tile) {
           this._loadPending(tab);
           this._setScale(tab, tile.scale);
-          tab.view.setBounds({ x: B.x + tile.view.x, y: B.y + tile.view.y, width: tile.view.width, height: tile.view.height });
+          tab.view.setBounds({ x: A.x + tile.view.x, y: A.y + tile.view.y, width: tile.view.width, height: tile.view.height });
           tab.shown = !this.overlayOn;
           tab.view.setVisible(tab.shown);
         } else {
@@ -975,6 +1013,8 @@ class TabManager {
      * recorded popup along the way and hard-stopping on an unknown dimming popup.
      * Returns 'ready' | 'paused' | 'stopped'.
      */
+    const emaBaseline = (prev, v) => (prev == null ? v : (1 - BASELINE_EMA) * prev + BASELINE_EMA * v);
+
     const waitForResolve = async () => {
       const spin = tab.clicker.targets.find((x) => x.role === 'spin');
       const start = Date.now();
@@ -996,24 +1036,38 @@ class TabManager {
           continue;
         }
 
-        // 2) Game dimmed by an UNKNOWN popup → deposit/insufficient/session: stop.
         const luma = await this._sampleLuma(t);
         if (!t.clicker.running) return 'stopped';
-        if (luma != null && t.clicker.baseLuma != null && luma < t.clicker.baseLuma * POPUP_DIM_RATIO) {
-          this._pauseClicker(id, 'popup');
-          return 'paused';
+
+        // 2) Spin button state: is it back at its recorded idle look?
+        let spinSim = null;
+        if (spin && spin.ref) {
+          spinSim = await this._matchRef(t, spin);
+          if (!t.clicker.running) return 'stopped';
+        }
+        const atIdle = spinSim != null && spinSim >= MATCH_THRESH;
+        if (atIdle) {
+          // Clean idle frame: the spin has resolved. Refresh the dim baseline from
+          // it (never from a spin/win flash) and, if the spin actually started,
+          // we're ready for the next one.
+          if (luma != null) t.clicker.baseLuma = emaBaseline(t.clicker.baseLuma, luma);
+          if (leftIdle) return 'ready';
         }
 
-        // 3) Spin button state: wait for it to leave idle (spin started) and then
-        //    return to idle (spin resolved → ready for the next one).
-        if (spin && spin.ref) {
-          const sim = await this._matchRef(t, spin);
+        // 3) Dim while the spinner is NOT back → could be a stop-modal, could be a
+        //    win/bonus animation. Confirm it persists before pausing; a transient
+        //    dim just means keep waiting for the spin to finish.
+        if (!atIdle && luma != null && t.clicker.baseLuma != null &&
+            luma < t.clicker.baseLuma * POPUP_DIM_RATIO) {
+          if (await this._confirmStopModal(t)) { this._pauseClicker(id, 'popup'); return 'paused'; }
           if (!t.clicker.running) return 'stopped';
-          if (sim != null) {
-            if (!leftIdle) { if (sim < MATCH_THRESH) leftIdle = true; }
-            else if (sim >= MATCH_THRESH) return 'ready';
-          }
-          // If it never visibly started, the click may have had no effect — proceed.
+          leftIdle = true; // the animation that dimmed counts as the spin having started
+          continue;
+        }
+
+        // 4) Track that the spin visibly started; proceed if it never did.
+        if (spin && spin.ref) {
+          if (!leftIdle && spinSim != null && spinSim < MATCH_THRESH) leftIdle = true;
           if (!leftIdle && Date.now() - start >= SPIN_START_MS) return 'ready';
         } else if (Date.now() - start >= NOREF_RESOLVE_MS) {
           return 'ready';
@@ -1040,28 +1094,46 @@ class TabManager {
           return;
         }
         t.clicker.blind = 0;
-        // Track the BRIGHTEST frame as the undimmed baseline. Using the first
-        // frame was fragile: resuming while a popup is up would bake the dim
-        // value in and silently disable the deposit/insufficient-balance stop
-        // for the rest of the run. Max self-corrects once a clean frame shows.
-        if (t.clicker.baseLuma == null || luma > t.clicker.baseLuma) t.clicker.baseLuma = luma;
-        if (luma < t.clicker.baseLuma * POPUP_DIM_RATIO) {
-          const adv = await firstAdvanceOnScreen(t);
+
+        const spin = t.clicker.targets.find((x) => x.role === 'spin');
+        // Is the spin button at its recorded idle look right now? (a clean frame)
+        let spinSim = null;
+        if (spin && spin.ref) {
+          spinSim = await this._matchRef(t, spin);
           if (!t.clicker.running) return;
-          if (adv) {
-            await this._clickTarget(t, adv);
-            if (!t.clicker.running) return;
-            recordClick();
-            if (reachedLimit()) return;
-            scheduleNext(CLICK_POLL_MS); // re-check promptly after advancing
-            return;
-          }
-          this._pauseClicker(id, 'popup');
+        }
+        const atIdle = spinSim == null || spinSim >= MATCH_THRESH; // no snapshot → assume idle
+        // Refresh the dim baseline only from clean idle frames, so a bright win
+        // flash can never inflate it (which used to make every later frame read as
+        // "dim" and pause after a single spin).
+        if (atIdle) t.clicker.baseLuma = emaBaseline(t.clicker.baseLuma, luma);
+
+        // A known Continue-style popup sitting on screen → advance it.
+        const adv = await firstAdvanceOnScreen(t);
+        if (!t.clicker.running) return;
+        if (adv) {
+          await this._clickTarget(t, adv);
+          if (!t.clicker.running) return;
+          recordClick();
+          if (reachedLimit()) return;
+          scheduleNext(CLICK_POLL_MS); // re-check promptly after advancing
           return;
         }
 
-        // Click spin, then wait for the game to fully resolve before pacing on.
-        const spin = t.clicker.targets.find((x) => x.role === 'spin');
+        // Dim and the spinner isn't showing → maybe a stop-modal (deposit /
+        // insufficient funds). Confirm it persists before pausing; a lingering
+        // animation just needs another moment.
+        if (!atIdle && t.clicker.baseLuma != null && luma < t.clicker.baseLuma * POPUP_DIM_RATIO) {
+          if (await this._confirmStopModal(t)) { this._pauseClicker(id, 'popup'); return; }
+          if (!t.clicker.running) return;
+          scheduleNext(CLICK_POLL_MS); // transient → look again shortly
+          return;
+        }
+        // Not idle yet but not dim (mid-animation / reels settling): give it a beat
+        // rather than clicking spin into an unsettled screen.
+        if (!atIdle) { scheduleNext(CLICK_POLL_MS); return; }
+
+        // Clean idle spinner → click spin, then wait for the game to fully resolve.
         if (spin) {
           await this._clickTarget(t, spin);
           if (!t.clicker.running) return;
@@ -1253,6 +1325,40 @@ class TabManager {
       for (let i = 0; i < ref.length; i++) sum += Math.abs(g[i] - ref[i]);
       return 1 - (sum / ref.length) / 255;
     } catch (_e) { return null; }
+  }
+
+  /**
+   * A dim frame on its own is not a stop-modal: a slot spin, win-line cycling or a
+   * bonus transition darkens the screen too, briefly. A real stop-modal (deposit /
+   * insufficient funds / session expired) keeps the screen dim and the spin button
+   * hidden until it is dismissed. Watch for up to POPUP_CONFIRM_MS and only confirm
+   * if the screen never brightens back and the spinner never returns. A recorded
+   * Continue-style popup is handled by the caller, not here, so it is not a modal.
+   * Returns true only when we are sure the game is stuck behind a modal.
+   */
+  async _confirmStopModal(tab) {
+    const spin = tab.clicker && tab.clicker.targets.find((x) => x.role === 'spin');
+    const deadline = Date.now() + POPUP_CONFIRM_MS;
+    while (Date.now() < deadline) {
+      await this._sleep(CLICK_POLL_MS);
+      if (!tab.clicker || !tab.clicker.running) return false;
+      // A known Continue / bonus button is up → not a stop-modal; let the caller advance it.
+      for (const adv of tab.clicker.targets.filter((x) => x.role === 'advance')) {
+        const s = await this._matchRef(tab, adv);
+        if (!tab.clicker.running) return false;
+        if (s != null && s >= ADVANCE_THRESH) return false;
+      }
+      const luma = await this._sampleLuma(tab);
+      if (!tab.clicker.running) return false;
+      if (luma == null) continue; // can't see — never confirm a pause from a blind frame
+      if (tab.clicker.baseLuma == null || luma >= tab.clicker.baseLuma * POPUP_DIM_RATIO) return false; // brightened → transient
+      if (spin && spin.ref) {
+        const s = await this._matchRef(tab, spin);
+        if (!tab.clicker.running) return false;
+        if (s != null && s >= MATCH_THRESH) return false; // spinner returned → spin resolved
+      }
+    }
+    return true; // stayed dim and the spinner stayed gone the whole time → real modal
   }
 
   /**

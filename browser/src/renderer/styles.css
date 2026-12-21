@@ -593,5 +593,11 @@ button { font-family: inherit; transition: background .12s ease, border-color .1
 .gt-btn.go { border-color: var(--accent); background: var(--accent-soft); color: var(--accent-strong); }
 .gt-btn.stop { border-color: color-mix(in srgb, var(--danger) 55%, transparent); background: color-mix(in srgb, var(--danger) 12%, transparent); color: var(--danger); }
 .gt-btn.ghost { padding: 0 6px; font-size: 13px; line-height: 1; }
+.gt-btn.x { padding: 0 6px; font-size: 12px; line-height: 1; color: var(--muted); }
+.gt-btn.x:hover { border-color: var(--danger); color: var(--danger); background: color-mix(in srgb, var(--danger) 12%, transparent); }
 .gt-btn:hover { filter: brightness(0.96); }
 .gt-body { flex: 1 1 auto; background: var(--surface-2); } /* the tab's own view is drawn over this */
+
+/* Grid view reclaims the tab strip + identity bar so the tiles fill the window. */
+body.grid-on #tabstrip,
+body.grid-on #identity-bar { display: none; }

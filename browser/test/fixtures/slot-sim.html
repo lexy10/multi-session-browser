@@ -10,8 +10,13 @@
     as an auto-advance popup.
   - When balance runs out a "bad" popup appears (blue "Add funds to balance") —
     the clicker must PAUSE on it and never click it.
-  URL options: ?balance=5&bonusEvery=4&spinMs=2500
-  Test readout: window.__sim = { balance, spins, continues, depositClicks, bonusUp, brokeUp, spinning }
+  - Every `winEvery` spins (0 = off) a transient win animation plays for winMs:
+    a bright flash then a dim sweep, covering the spin button, then it clears.
+    This mimics a real slot's win/bonus celebration — the clicker must RIDE
+    THROUGH it (keep spinning), never pause. It is the case that used to pause
+    FanDuel after one spin (a bright flash inflated the dim baseline).
+  URL options: ?balance=5&bonusEvery=4&spinMs=2500&winEvery=1&winMs=1500
+  Test readout: window.__sim = { balance, spins, continues, depositClicks, wins, bonusUp, brokeUp, spinning, winUp }
 -->
 <style>
   html,body{margin:0;height:100%;background:#1b2a36;color:#fff;font-family:-apple-system,Segoe UI,sans-serif;overflow:hidden;}
@@ -27,6 +32,12 @@
   .blue{background:#2563eb;}
   #dev{position:absolute;top:12px;right:12px;display:flex;gap:8px;}
   #dev button{padding:6px 10px;border:0;border-radius:6px;background:#334;color:#fff;cursor:pointer;}
+  /* Transient win animation: a full-screen overlay that flashes bright, then dims,
+     then clears — like a real slot's win-line / coin-fountain celebration. It covers
+     the spin button (so it looks "not idle") and swings brightness up then down.
+     The clicker must RIDE THROUGH it, not pause. Not a modal: it never blocks input
+     and always clears on its own. */
+  #winfx{position:absolute;inset:0;display:none;pointer-events:none;}
 </style>
 </head>
 <body>
@@ -38,6 +49,7 @@
   </div>
   <div id="reels">🍒🍋⭐</div>
   <button id="spin">SPIN</button>
+  <div id="winfx"></div>
 
   <!-- "good" popup: a bonus/continue screen (record this Continue button) -->
   <div class="modal" id="bonus"><div class="card">
@@ -58,23 +70,34 @@
   const SYMBOLS = ['🍒', '🍋', '⭐', '🔔', '🍉', '7️⃣'];
   const sim = window.__sim = {
     balance: num('balance', 5), bonusEvery: num('bonusEvery', 4), spinMs: num('spinMs', 2500),
-    spins: 0, continues: 0, depositClicks: 0, bonusUp: false, brokeUp: false, spinning: false
+    winEvery: num('winEvery', 0), winMs: num('winMs', 1500),
+    spins: 0, continues: 0, depositClicks: 0, wins: 0, bonusUp: false, brokeUp: false, spinning: false, winUp: false
   };
   const show = (id, on) => { $(id).style.display = on ? 'flex' : 'none'; };
+  // A win celebration: bright flash (would inflate a max-baseline) then a dim
+  // sweep (would trip a naive dim guard), covering the spin button, then clears.
+  function playWin() {
+    sim.wins++; sim.winUp = true;
+    const fx = $('#winfx');
+    fx.style.display = 'block';
+    fx.style.background = 'rgba(255,255,255,0.92)'; // bright flash
+    setTimeout(() => { fx.style.background = 'rgba(0,0,0,0.78)'; }, sim.winMs * 0.4); // then dim
+    setTimeout(() => { fx.style.display = 'none'; sim.winUp = false; draw(); }, sim.winMs);
+  }
   function draw() {
     sim.bonusUp = $('#bonus').style.display === 'flex';
     sim.brokeUp = $('#broke').style.display === 'flex';
     $('#hud').innerHTML =
       'balance: $' + sim.balance.toFixed(2) + '<br>spins: ' + sim.spins +
       '<br>continues clicked: ' + sim.continues + '<br>bonus up: ' + sim.bonusUp +
-      '<br>broke up: ' + sim.brokeUp +
+      '<br>broke up: ' + sim.brokeUp + '<br>wins: ' + sim.wins +
       (sim.depositClicks ? '<br><b style="color:#f87171">DEPOSIT CLICKED ×' + sim.depositClicks + '</b>' : '');
   }
   function rollReels() {
     $('#reels').textContent = [0, 1, 2].map(() => SYMBOLS[Math.floor(Math.random() * SYMBOLS.length)]).join('');
   }
   $('#spin').addEventListener('click', () => {
-    if (sim.spinning || sim.bonusUp || sim.brokeUp) return;          // modal / mid-spin blocks
+    if (sim.spinning || sim.bonusUp || sim.brokeUp || sim.winUp) return; // modal / mid-spin / win fx blocks
     if (sim.balance < 1) { show('#broke', true); draw(); return; }  // out of money → bad popup
     sim.spinning = true;
     $('#spin').textContent = '…'; $('#spin').style.background = '#6b7280';
@@ -85,6 +108,7 @@
       sim.spinning = false;
       $('#spin').textContent = 'SPIN'; $('#spin').style.background = '#16a34a';
       if (sim.bonusEvery > 0 && sim.spins % sim.bonusEvery === 0) show('#bonus', true); // good popup
+      else if (sim.winEvery > 0 && sim.spins % sim.winEvery === 0) playWin();           // transient win fx
       draw();
     }, sim.spinMs);
   });

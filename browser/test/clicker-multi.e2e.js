@@ -13,6 +13,8 @@
  *  3. grid view: same run with every tab a scaled tile; layout stays full-size
  *  4. a tab whose screen can't be read never clicks and pauses ("blind")
  *  5. grid layout: tiles don't overlap, fit the area, >9 tabs keep running hidden
+ *  6. a transient win animation (bright flash + dim sweep every spin) must NOT
+ *     pause the clicker — the bug that stopped FanDuel after one spin
  * Exit code 0 = all passed.
  */
 const path = require('path');
@@ -182,6 +184,27 @@ async function main() {
   const back = await js(extra[0], 'innerWidth + "x" + innerHeight');
   check(!tm.gridOn && extra[0].shown && extra[0].scale === 1 && back === `${W}x${H}`, 'open a tile → single view at 100%', back);
   check([...tm.tabs.values()].filter((t) => t.shown).length === 1, 'single view: exactly one tab view visible');
+
+  // ---------- 6. transient win animation must NOT pause (the FanDuel-after-1-spin bug) ----------
+  // Every spin plays a win celebration: a bright flash (which used to inflate the
+  // dim baseline) then a dim sweep covering the spin button (which used to trip the
+  // dim guard) — then it clears. The clicker must ride through all of them and only
+  // pause at the real insufficient-funds modal, having spun the whole balance.
+  tm.setGrid(false);
+  const winTab = tabs[0];
+  tm.activateTab(winTab.id);
+  await resetSim(winTab, 'balance=5&bonusEvery=0&spinMs=800&winEvery=1&winMs=1500');
+  log('win-fx: running');
+  tm.startClicker(winTab.id);
+  const finished = await waitFor(() => winTab.clicker.paused || !winTab.clicker.running, 90000, 500);
+  const ws = (await sims([winTab]))[0];
+  check(finished, 'win-fx: tab finished on its own', `spins ${ws.spins}, wins ${ws.wins}`);
+  check(ws.wins >= 5, 'win-fx: a win animation played on every spin', `wins ${ws.wins}`);
+  check(ws.spins === 5, 'win-fx: rode through every win and spun the whole balance (no false pause)', `${ws.spins}/5 spins`);
+  check(ws.depositClicks === 0, 'win-fx: never clicked "Add funds"', `deposit clicks ${ws.depositClicks}`);
+  check(winTab.clicker.paused && winTab.clicker.pauseReason === 'popup' && ws.brokeUp,
+    'win-fx: paused only at the real insufficient-funds modal', `reason=${winTab.clicker.pauseReason} broke=${ws.brokeUp}`);
+  tm.stopClicker(winTab.id);
 
   console.log(`\n${failures === 0 ? 'ALL PASSED' : failures + ' FAILED'}`);
   for (const id of [...tm.order]) await tm.closeTab(id);
