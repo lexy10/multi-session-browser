@@ -97,10 +97,10 @@ const BLIND_LIMIT = 3;
 // Zoom is per-host per-session in Chromium, and every tab has its own session,
 // so a tile's zoom never leaks into another tab.
 const GRID_MAX = 9;        // tiles shown (3×3); further tabs keep running hidden
-const GRID_BAR = 36;       // renderer's grid toolbar strip above the tiles
-const GRID_HEADER = 28;    // per-tile header (title, status, buttons) above each view
-const GRID_GAP = 8;        // minimum gap between tiles (leftover width is added to it)
-const GRID_PAD = 6;        // outer padding so tiles nearly reach the window edges
+const GRID_BAR = 34;       // renderer's grid toolbar strip above the tiles
+const GRID_HEADER = 24;    // per-tile header (title, status, buttons) above each view
+const GRID_GAP = 6;        // uniform gap between tiles
+const GRID_PAD = 4;        // outer padding so tiles nearly reach the window edges
 const MIN_ZOOM = 0.25;     // Chromium's minimum zoom factor
 
 // Floating status HUD shown over the active tab while it is clicking.
@@ -743,10 +743,13 @@ class TabManager {
    * Tiles for the first GRID_MAX tabs, laid out to fill `gridArea` (the on-screen
    * space, enlarged by hiding the tab strip). Each tile keeps `bounds`' aspect
    * ratio — the single-view page shape — so the page lays out exactly as it did
-   * when the targets were recorded; only the drawing is zoomed. The column count
-   * is chosen to make tiles as large as possible, then any leftover horizontal
-   * space is spread into the gaps so the tiles reach both edges (full width).
-   * Rects are relative to the content area (gridArea) origin.
+   * when the targets were recorded; only the drawing is zoomed.
+   *
+   * The area is divided into equal cells (uniform gaps, edge to edge), and each
+   * tile is sized as large as its aspect allows and CENTRED in its cell. The
+   * leftover from the aspect lock is therefore spread EVENLY as a thin margin
+   * around every tile instead of piling up into one wide band — the tiles are
+   * maximised and the spacing is equal. Rects are relative to the gridArea origin.
    */
   _computeGrid() {
     const ids = this.order.slice(0, GRID_MAX);
@@ -756,36 +759,34 @@ class TabManager {
     if (!n || B.width < 50 || B.height < 50 || A.width < 50 || A.height < 50) return [];
     const areaW = A.width - 2 * GRID_PAD;
     const areaH = A.height - GRID_BAR - 2 * GRID_PAD;
+    // Pick the column count that makes the tiles (header + aspect-locked view)
+    // as large as possible.
     let best = null;
     for (let cols = 1; cols <= n; cols++) {
       const rows = Math.ceil(n / cols);
-      const tileW = (areaW - (cols - 1) * GRID_GAP) / cols;
-      const tileH = (areaH - (rows - 1) * GRID_GAP) / rows;
-      const z = Math.min(tileW / B.width, (tileH - GRID_HEADER) / B.height);
-      if (!best || z > best.z + 1e-9) best = { cols, rows, tileW, tileH, z };
+      const cellW = (areaW - (cols - 1) * GRID_GAP) / cols;
+      const cellH = (areaH - (rows - 1) * GRID_GAP) / rows;
+      const z = Math.min(cellW / B.width, (cellH - GRID_HEADER) / B.height);
+      if (!best || z > best.z + 1e-9) best = { cols, rows, cellW, cellH, z };
     }
-    const { cols, rows } = best;
-    const vw = Math.max(1, Math.round(B.width * Math.min(1, Math.max(MIN_ZOOM, best.z))));
-    const scale = vw / B.width; // exact, so the CSS width is exactly the full width
+    const { cols, rows, cellW, cellH } = best;
+    const z = Math.min(1, Math.max(MIN_ZOOM, best.z));
+    const vw = Math.max(1, Math.round(B.width * z));
+    const scale = vw / B.width; // exact, so the page's CSS width stays = B.width
     const vh = Math.max(1, Math.round(B.height * scale));
-    // Push the outer columns out to the window edges (leftover width goes BETWEEN
-    // the columns, not into side bands) so there is no empty space on the left and
-    // right — only a single column is simply centred.
-    const leftoverW = Math.max(0, areaW - (cols * vw + (cols - 1) * GRID_GAP));
-    const colGap = cols > 1 ? GRID_GAP + Math.floor(leftoverW / (cols - 1)) : GRID_GAP;
-    const usedW = cols * vw + (cols - 1) * colGap;
-    const ox = GRID_PAD + Math.max(0, Math.round((areaW - usedW) / 2));
-    const usedH = rows * (vh + GRID_HEADER) + (rows - 1) * GRID_GAP;
-    const oy = GRID_BAR + GRID_PAD + Math.max(0, Math.floor((areaH - usedH) / 2));
+    const tileH = GRID_HEADER + vh;
     return ids.map((id, i) => {
       const c = i % cols;
       const r = Math.floor(i / cols);
-      const x = ox + c * (vw + colGap);
-      const y = oy + r * (vh + GRID_HEADER + GRID_GAP);
+      const cellX = GRID_PAD + c * (cellW + GRID_GAP);
+      const cellY = GRID_BAR + GRID_PAD + r * (cellH + GRID_GAP);
+      // Centre the tile within its cell → equal margins all around.
+      const x = Math.round(cellX + (cellW - vw) / 2);
+      const y = Math.round(cellY + (cellH - tileH) / 2);
       return {
         id,
         scale,
-        card: { x, y, width: vw, height: vh + GRID_HEADER },
+        card: { x, y, width: vw, height: tileH },
         view: { x, y: y + GRID_HEADER, width: vw, height: vh }
       };
     });
