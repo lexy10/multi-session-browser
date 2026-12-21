@@ -775,14 +775,25 @@ class TabManager {
     const scale = vw / B.width; // exact, so the page's CSS width stays = B.width
     const vh = Math.max(1, Math.round(B.height * scale));
     const tileH = GRID_HEADER + vh;
+    // Spread the tiles EVENLY across the rows instead of greedily filling each
+    // row (which left a lone, awkward tile on the last row for e.g. 7 tabs:
+    // 3 + 3 + 1). Balanced gives 7 → 3 + 2 + 2, 8 → 3 + 3 + 2, etc. The fuller
+    // rows go on top. Each row is then centred, so short rows stay symmetric.
+    const base = Math.floor(n / rows);
+    const extra = n % rows; // this many top rows get one more tile
+    const rowOf = [];       // row index per tile, and its column within the row
+    const colOf = [];
+    const countOf = [];     // tiles in each tile's row
+    for (let r = 0, idx = 0; r < rows; r++) {
+      const cnt = base + (r < extra ? 1 : 0);
+      for (let k = 0; k < cnt; k++, idx++) { rowOf[idx] = r; colOf[idx] = k; countOf[idx] = cnt; }
+    }
     return ids.map((id, i) => {
-      const c = i % cols;
-      const r = Math.floor(i / cols);
-      // Centre a partial last row (5, 7, 8 tabs …) so it is balanced instead of
-      // left-aligned with an empty slot: the tiles rearrange to fill evenly.
-      const inRow = Math.min(cols, n - r * cols);
+      const r = rowOf[i];
+      const c = colOf[i];
+      const inRow = countOf[i];
       const rowW = inRow * cellW + (inRow - 1) * GRID_GAP;
-      const rowOx = GRID_PAD + Math.max(0, (areaW - rowW) / 2);
+      const rowOx = GRID_PAD + Math.max(0, (areaW - rowW) / 2); // centre the row
       const cellX = rowOx + c * (cellW + GRID_GAP);
       const cellY = GRID_BAR + GRID_PAD + r * (cellH + GRID_GAP);
       // Centre the tile within its cell → equal margins all around.
